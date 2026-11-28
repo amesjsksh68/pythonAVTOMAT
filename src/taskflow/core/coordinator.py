@@ -37,6 +37,11 @@ running attempts finish — the state machine has no RUNNING -> CANCELLED, and k
 half-done side effect is worse than letting it complete. The run ends CANCELLED once
 the last of them is done; their outcomes no longer start children or retries.
 
+Schedule ticks use the same Scheduler with the root's ``task_id`` as the key (task ids
+cannot contain ":", so they never collide with retry keys). The next tick is booked
+*before* the run starts, so a slow start never delays the schedule; a tick that finds
+the previous run still active is skipped (``max_active_runs``) and logged.
+
 The coordinator awaits ``runner.execute(job)`` directly instead of reacting to the
 executor's events: the outcome cannot be lost, and the slot is released in a
 ``finally`` even if the attempt is cancelled. Events stay for observers (storage,
@@ -72,7 +77,8 @@ from taskflow.core.ports import Clock, RunRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
 from taskflow.core.retry import backoff_delay, should_retry
 from taskflow.core.states import transition
-from taskflow.models import PipelineRun, RunStatus, TaskRun
+from taskflow.core.ticks import deadline_after, next_tick
+from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +214,8 @@ class Coordinator:
         self._active_by_root: Counter[str] = Counter()
         self._retries: dict[str, tuple[int, str]] = {}
         """Booked retry key -> (pipeline_run_id, task_id)."""
+        self._tick_wall: dict[str, float] = {}
+        """Root -> wall time of its booked tick (the grid interval ticks stay on)."""
         # The loop holds tasks weakly; keep attempts alive until they finish.
         self._attempts: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -230,6 +238,25 @@ class Coordinator:
         """State of a run that has not finished yet."""
         return self._pipelines.get(pipeline_run_id)
 
+    def add_task(self, task: TaskDefinition) -> None:
+        """Register ``task`` and book its first tick if it is a root."""
+        self._registry.add(task)
+        self._sync_ticks(task.id)
+
+    def replace_task(self, task: TaskDefinition) -> None:
+        """Replace a definition; its ticks are re-planned from now."""
+        self._registry.replace(task)
+        self._sync_ticks(task.id)
+
+    def remove_task(self, task_id: str) -> None:
+        """Delete a task and its booked tick. Active runs keep their snapshot."""
+        self._registry.remove(task_id)
+        self._sync_ticks(task_id)
+
+    def next_tick_at(self, task_id: str) -> float | None:
+        """Wall time of the booked tick of a root, if any."""
+        return self._tick_wall.get(task_id)
+
     async def start_pipeline(self, root: str) -> PipelineRun:
         """Start a run of the pipeline rooted at ``root``.
 
@@ -242,9 +269,12 @@ class Coordinator:
         # Reserved before the await below: two triggers in the same loop iteration
         # would otherwise both pass the check while the first is still being created.
         self._active_by_root[root] += 1
+        started_at = self._clock.wall()
         try:
             record, root_run = await self._repo.create_pipeline_run(
-                root_task=root, started_at=self._clock.wall(), deadline_at=None
+                root_task=root,
+                started_at=started_at,
+                deadline_at=_deadline(spec.tasks[root], started_at),
             )
         except BaseException:
             self._release_root(root)
@@ -289,7 +319,7 @@ class Coordinator:
         if key.startswith(RETRY_PREFIX):
             self._on_retry_due(key)
         else:
-            logger.warning("unexpected scheduler key %r", key)
+            await self._on_tick(key)
 
     async def aclose(self) -> None:
         """Stop dispatching and cancel running attempts (service shutdown)."""
@@ -298,6 +328,48 @@ class Coordinator:
         for task in attempts:
             task.cancel()
         await asyncio.gather(*attempts, return_exceptions=True)
+
+    # -- ticks ------------------------------------------------------------------------
+
+    def _sync_ticks(self, task_id: str) -> None:
+        """Make the booked tick of ``task_id`` match its current definition."""
+        task = self._registry.find(task_id)
+        if task is None or task.schedule is None or not task.enabled:
+            self._timer.cancel(task_id)
+            self._tick_wall.pop(task_id, None)
+            return
+        self._plan_tick(task, previous=None)
+
+    def _plan_tick(self, task: TaskDefinition, previous: float | None) -> None:
+        assert task.schedule is not None
+        if task.schedule.kind == "cron":
+            logger.warning(
+                "cron schedules are not supported yet; %r runs only when triggered",
+                task.id,
+                extra={"task_id": task.id},
+            )
+            return
+        now_wall = self._clock.wall()
+        tick = next_tick(task.schedule, after=now_wall, previous=previous)
+        if tick is None:
+            self._timer.cancel(task.id)
+            self._tick_wall.pop(task.id, None)
+            logger.info("no more ticks", extra={"task_id": task.id})
+            return
+        self._tick_wall[task.id] = tick
+        # Wall target -> monotonic deadline, at the last moment (see core/ticks.py).
+        self._timer.schedule(task.id, self._clock.now() + (tick - now_wall))
+
+    async def _on_tick(self, task_id: str) -> None:
+        previous = self._tick_wall.pop(task_id, None)
+        task = self._registry.find(task_id)
+        if task is None or task.schedule is None or not task.enabled:
+            return  # deleted or disabled after the tick was booked
+        self._plan_tick(task, previous)
+        try:
+            await self.start_pipeline(task_id)
+        except PipelineAlreadyRunning:
+            logger.info("tick skipped: previous run still active", extra={"task_id": task_id})
 
     # -- dispatcher -------------------------------------------------------------------
 
@@ -565,3 +637,9 @@ class Coordinator:
         self._active_by_root[root] -= 1
         if self._active_by_root[root] <= 0:
             del self._active_by_root[root]
+
+
+def _deadline(root: TaskDefinition, started_at: float) -> float | None:
+    if root.deadline is None or root.schedule is None:
+        return None
+    return deadline_after(root.deadline, root.schedule.timezone, started_at)
