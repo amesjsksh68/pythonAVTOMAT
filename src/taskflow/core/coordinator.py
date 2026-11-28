@@ -584,8 +584,10 @@ class Coordinator:
         * ``catchup=True`` — the latest ``MAX_CATCHUP`` missed ticks are queued and run
           one after another (as ``max_active_runs`` allows), oldest first.
 
-        A manual trigger moves the anchor too. That can hide a tick only if it was
-        triggered *after* the tick it would hide, i.e. the work was done anyway.
+        Runs are not marked as "tick" or "manual" in storage, so a manual trigger
+        moves the anchor too: an interval grid continues from the trigger after a
+        restart (while running, only ticks move it), and a tick is counted as done
+        if a manual run started after it — the work was done anyway.
         """
         now_wall, now = self._clock.wall(), self._clock.now()
         bookings: list[tuple[str, float]] = []

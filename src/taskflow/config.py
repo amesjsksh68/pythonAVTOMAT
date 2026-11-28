@@ -20,3 +20,6 @@ class Settings(BaseSettings):
     retry_seed: int | None = Field(
         None, description="seed for retry jitter; unset = different every start"
     )
+    db_path: str = Field(
+        "taskflow.db", description="SQLite file; ':memory:' for a throwaway database"
+    )

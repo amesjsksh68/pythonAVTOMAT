@@ -1,7 +1,7 @@
 """Composition root: the only place that knows every concrete class.
 
-The core depends on ports (``Clock``, ``RunRepository``); here they get their real
-implementations, and the core gets wired to the API. Run with::
+The core depends on ports (``Clock``, ``RunRepository``, ``TaskRepository``); here they
+get their real implementations, and the core gets wired to the API. Run with::
 
     uv run uvicorn --factory taskflow.main:create_app
 """
@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from taskflow.api.app import Core
+from taskflow.api.app import Core, Lifecycle
 from taskflow.api.app import create_app as create_api
 from taskflow.config import Settings
 from taskflow.core.clock import RealClock
@@ -25,7 +25,7 @@ from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.handlers import builtin  # noqa: F401  (registers built-in handlers)
 from taskflow.handlers.registry import HANDLERS, HandlerSpec, validation_context
-from taskflow.storage.memory import InMemoryRunRepository, InMemoryTaskRepository
+from taskflow.storage.sqlite import SqliteStorage
 
 
 def build_core(
@@ -36,12 +36,19 @@ def build_core(
     tasks: TaskRepository | None = None,
     handlers: dict[str, HandlerSpec[Any]] | None = None,
 ) -> Core:
-    """Assemble the core. Every argument has a production default; tests override."""
+    """Assemble the core. Every argument has a production default; tests override.
+
+    Without ``repo`` and ``tasks`` both live in one ``SqliteStorage`` at
+    ``settings.db_path``; it is opened and closed by the app's lifespan.
+    """
     settings = settings or Settings()
     clock = clock or RealClock()
-    repo = repo or InMemoryRunRepository()
-    tasks = tasks or InMemoryTaskRepository()
     handlers = HANDLERS if handlers is None else handlers
+    resources: list[Lifecycle] = []
+    if repo is None or tasks is None:
+        storage = SqliteStorage(settings.db_path, validation_context=validation_context(handlers))
+        resources.append(storage)
+        repo, tasks = repo or storage, tasks or storage
     bus = EventBus()
     registry = TaskRegistry()
 
@@ -72,6 +79,7 @@ def build_core(
         scheduler=scheduler,
         repo=repo,
         validation_context=validation_context(handlers),
+        resources=tuple(resources),
     )
 
 

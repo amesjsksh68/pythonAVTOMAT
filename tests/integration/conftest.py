@@ -1,8 +1,9 @@
-"""Shared fixtures for API tests: a service on the in-memory repository."""
+"""Shared fixtures for API tests: the real service on a SQLite file."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,9 +15,19 @@ from taskflow.main import build_core
 
 
 @pytest.fixture
-def client() -> Iterator[TestClient]:
-    app = create_app(build_core(Settings(max_concurrent=4, max_active_runs=1, retry_seed=1)))
-    with TestClient(app) as test_client:  # `with` runs the lifespan
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "taskflow.db"
+
+
+def service(db_path: Path) -> TestClient:
+    """A fresh service process on ``db_path``; enter it with ``with`` to run the lifespan."""
+    settings = Settings(max_concurrent=4, max_active_runs=1, retry_seed=1, db_path=str(db_path))
+    return TestClient(create_app(build_core(settings)))
+
+
+@pytest.fixture
+def client(db_path: Path) -> Iterator[TestClient]:
+    with service(db_path) as test_client:  # `with` runs the lifespan
         yield test_client
 
 
