@@ -1,0 +1,87 @@
+"""In-memory ``RunRepository``: for core tests and for running without a database.
+
+Same interface and semantics as the SQLite repository (stage 4), so the core cannot
+tell them apart. Nothing survives a restart.
+"""
+
+from __future__ import annotations
+
+import itertools
+
+from taskflow.models import PipelineRun, RunStatus, TaskRun
+
+
+class InMemoryRunRepository:
+    """Dicts keyed by id. Records are frozen, so storing references is safe."""
+
+    def __init__(self) -> None:
+        self._pipelines: dict[int, PipelineRun] = {}
+        # dict keeps insertion order, and ids grow, so iteration order = creation order.
+        self._task_runs: dict[int, TaskRun] = {}
+        self._pipeline_ids = itertools.count(1)
+        self._task_run_ids = itertools.count(1)
+
+    async def create_pipeline_run(
+        self, *, root_task: str, started_at: float, deadline_at: float | None
+    ) -> tuple[PipelineRun, TaskRun]:
+        pipeline = PipelineRun(
+            id=next(self._pipeline_ids),
+            root_task=root_task,
+            status=RunStatus.RUNNING,
+            started_at=started_at,
+            deadline_at=deadline_at,
+        )
+        # Both records are built before either is stored: nothing to roll back.
+        root = self._new_task_run(pipeline.id, root_task, RunStatus.PENDING, started_at)
+        self._pipelines[pipeline.id] = pipeline
+        self._task_runs[root.id] = root
+        return pipeline, root
+
+    async def create_task_run(
+        self, *, pipeline_run_id: int, task_id: str, status: RunStatus, scheduled_at: float
+    ) -> TaskRun:
+        if pipeline_run_id not in self._pipelines:
+            raise KeyError(f"pipeline run {pipeline_run_id} does not exist")
+        run = self._new_task_run(pipeline_run_id, task_id, status, scheduled_at)
+        self._task_runs[run.id] = run
+        return run
+
+    async def save_task_run(self, run: TaskRun) -> None:
+        if run.id not in self._task_runs:
+            raise KeyError(f"task run {run.id} does not exist")
+        self._task_runs[run.id] = run
+
+    async def save_pipeline_run(self, run: PipelineRun) -> None:
+        if run.id not in self._pipelines:
+            raise KeyError(f"pipeline run {run.id} does not exist")
+        self._pipelines[run.id] = run
+
+    async def get_pipeline_run(self, pipeline_run_id: int) -> PipelineRun | None:
+        return self._pipelines.get(pipeline_run_id)
+
+    async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
+        return [r for r in self._task_runs.values() if r.pipeline_run_id == pipeline_run_id]
+
+    async def list_task_runs(
+        self, *, task_id: str | None = None, status: RunStatus | None = None, limit: int = 50
+    ) -> list[TaskRun]:
+        found: list[TaskRun] = []
+        for run in reversed(self._task_runs.values()):
+            if (task_id is None or run.task_id == task_id) and (
+                status is None or run.status is status
+            ):
+                found.append(run)
+                if len(found) == limit:
+                    break
+        return found
+
+    def _new_task_run(
+        self, pipeline_run_id: int, task_id: str, status: RunStatus, scheduled_at: float
+    ) -> TaskRun:
+        return TaskRun(
+            id=next(self._task_run_ids),
+            pipeline_run_id=pipeline_run_id,
+            task_id=task_id,
+            status=status,
+            scheduled_at=scheduled_at,
+        )
