@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taskflow</title>
+<style>
+  :root { --fg: #212529; --muted: #868e96; --line: #dee2e6; --bg: #fff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  header { display: flex; gap: 16px; align-items: baseline; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 18px; }
+  header form { margin-left: auto; display: flex; gap: 8px; align-items: center; color: var(--muted); }
+  input { width: 6em; padding: 3px 6px; font: inherit; }
+  main { padding: 16px 20px; display: grid; gap: 16px; }
+  .summary { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+  .summary span { color: var(--muted); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; background: #f1f3f5; }
+  .SUCCESS { background: #d3f9d8; } .FAILED { background: #ffe3e3; } .RUNNING { background: #d0ebff; }
+  .RETRYING { background: #fff3bf; } .CANCELLED, .SKIPPED { background: #f8f9fa; color: var(--muted); }
+  #graph { overflow-x: auto; min-height: 80px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .error { color: #c92a2a; white-space: pre-wrap; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Taskflow</h1>
+  <span id="updated" class="empty"></span>
+  <form id="pick">
+    <label for="run">прогон #</label>
+    <input id="run" type="number" min="1" placeholder="последний">
+  </form>
+</header>
+<main>
+  <section class="summary" id="summary"><span class="empty">Нет прогонов.</span></section>
+  <section id="graph"></section>
+  <section>
+    <table>
+      <thead><tr><th>Задача</th><th>Статус</th><th>Попытка</th><th>Старт</th><th>Конец</th><th>Длительность</th><th>Ошибка</th></tr></thead>
+      <tbody id="tasks"></tbody>
+    </table>
+  </section>
+</main>
+<script type="module">
+  // Mermaid from a CDN (PLAN.md 5.12): no build step, the page is one static file.
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
+
+  const REFRESH_MS = 2000;
+  const params = new URLSearchParams(location.search);
+  const runInput = document.getElementById("run");
+  runInput.value = params.get("run") ?? "";
+  let lastGraph = "";
+
+  document.getElementById("pick").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const url = new URL(location.href);
+    runInput.value ? url.searchParams.set("run", runInput.value) : url.searchParams.delete("run");
+    history.replaceState(null, "", url);
+    refresh();
+  });
+
+  async function getJson(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async function pickRun() {
+    if (runInput.value) return Number(runInput.value);
+    const [latest] = await getJson("/runs?limit=1");  // newest task run -> its pipeline
+    return latest ? latest.pipeline_run_id : null;
+  }
+
+  const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
+
+  function cell(row, text, className) {
+    const td = row.insertCell();
+    td.textContent = text;  // textContent, never innerHTML: errors are arbitrary text
+    if (className) td.className = className;
+    return td;
+  }
+
+  function badge(status) {
+    const span = document.createElement("span");
+    span.className = `badge ${status}`;
+    span.textContent = status;
+    return span;
+  }
+
+  function renderSummary(run) {
+    const summary = document.getElementById("summary");
+    summary.replaceChildren();
+    const add = (label, value) => {
+      const item = document.createElement("div");
+      const name = document.createElement("span");
+      name.textContent = `${label}: `;
+      item.append(name, value);
+      summary.append(item);
+    };
+    add(`Прогон #${run.id}`, badge(run.status));
+    add("Пайплайн", run.root_task);
+    add("Старт", when(run.started_at));
+    add("Дедлайн", when(run.deadline_at));
+    add("Конец", when(run.finished_at));
+  }
+
+  function renderTasks(tasks) {
+    const body = document.getElementById("tasks");
+    body.replaceChildren();
+    for (const task of tasks) {
+      const row = body.insertRow();
+      cell(row, task.task_id);
+      row.insertCell().append(badge(task.status));
+      cell(row, String(task.attempt), "num");
+      cell(row, when(task.started_at), "num");
+      cell(row, when(task.finished_at), "num");
+      cell(row, task.duration_sec == null ? "—" : `${task.duration_sec.toFixed(2)} с`, "num");
+      cell(row, task.error ?? "", "error");
+    }
+  }
+
+  async function renderGraph(runId) {
+    const text = await (await fetch(`/dag?format=mermaid&run_id=${runId}`)).text();
+    if (text === lastGraph) return;  // re-render only on change: no flicker every refresh
+    lastGraph = text;
+    const { svg } = await mermaid.render("dag-svg", text);
+    document.getElementById("graph").innerHTML = svg;
+  }
+
+  async function refresh() {
+    try {
+      const runId = await pickRun();
+      if (runId !== null) {
+        const run = await getJson(`/pipelines/${runId}`);
+        renderSummary(run);
+        renderTasks(run.tasks);
+        await renderGraph(runId);
+      }
+      document.getElementById("updated").textContent = `обновлено ${new Date().toLocaleTimeString()}`;
+    } catch (error) {
+      document.getElementById("updated").textContent = String(error);
+    }
+  }
+
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>
