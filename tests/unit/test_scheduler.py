@@ -3,6 +3,8 @@
 from taskflow.core.scheduler import DEFAULT_COMPACT_MIN_GARBAGE, Entry, Scheduler
 from tests.fakes import FakeClock
 
+FIFO_KEYS = ["k5", "k2", "k7", "k0", "k6", "k3", "k1", "k4"]
+
 
 async def _never_called(key: str) -> None:
     raise AssertionError(f"on_due must not run in heap-only tests: {key}")
@@ -35,10 +37,12 @@ def test_pops_in_time_order() -> None:
 
 def test_fifo_for_equal_time() -> None:
     scheduler = make_scheduler()
-    for key in ["first", "second", "third"]:
+    # 8 keys, not in sorted order: with fewer equal items heapq can keep insertion
+    # order by accident, and sorted names would hide a comparison by key
+    for key in FIFO_KEYS:
         scheduler.schedule(key, 5.0)
 
-    assert drain(scheduler, now=5.0) == ["first", "second", "third"]
+    assert drain(scheduler, now=5.0) == FIFO_KEYS
 
 
 def test_nothing_due_before_run_at() -> None:

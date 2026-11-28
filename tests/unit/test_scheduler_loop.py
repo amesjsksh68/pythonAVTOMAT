@@ -9,6 +9,8 @@ import pytest
 from taskflow.core.scheduler import Scheduler
 from tests.fakes import FakeClock
 
+FIFO_KEYS = ["k5", "k2", "k7", "k0", "k6", "k3", "k1", "k4"]
+
 
 class Harness:
     """A running scheduler that records ``(key, now)`` for every fired key."""
@@ -59,12 +61,14 @@ async def test_fires_in_time_order_at_their_times(h: Harness) -> None:
 
 async def test_fifo_for_equal_time(h: Harness) -> None:
     await h.start()
-    for key in ["first", "second", "third"]:
+    # 8 keys, not in sorted order: with fewer equal items heapq can keep insertion
+    # order by accident, and sorted names would hide a comparison by key
+    for key in FIFO_KEYS:
         h.scheduler.schedule(key, 5.0)
 
     await h.clock.advance(5)
 
-    assert h.fired_keys == ["first", "second", "third"]
+    assert h.fired_keys == FIFO_KEYS
 
 
 async def test_does_not_fire_early(h: Harness) -> None:
