@@ -80,6 +80,12 @@ module = ["tests.*"]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 
+[[tool.mypy.overrides]]
+# croniter ships no type hints; it is a dev-only reference for the cron tests and adding
+# types-croniter would be a new dependency (PLAN.md section 0).
+module = ["croniter"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--strict-config", "-ra"]
