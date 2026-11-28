@@ -1,9 +1,15 @@
 """Executor: runs one attempt of a task — *how*, never *whether to retry*.
 
-It limits parallelism, enforces the timeout, classifies the outcome and publishes
-``RunStarted`` then ``RunSucceeded`` / ``RunFailed(retryable)``. Deciding whether a
-failed run gets another attempt is the coordinator's job (it knows the retry policy
-and the attempts left), so the executor stays a pure "do it once" component.
+It enforces the timeout, classifies the outcome and publishes ``RunStarted`` then
+``RunSucceeded`` / ``RunFailed(retryable)``. Two decisions are deliberately not here:
+
+- *whether to retry* — the coordinator knows the retry policy and the attempts left;
+- *how many run at once* — the coordinator's dispatcher owns the limit and the order
+  of ready tasks (an explicit heap with a ``priority`` function), because the same
+  policy must be replayed by the forecast simulator. An ``asyncio.Semaphore`` here
+  would hide that order inside its waiter queue.
+
+So the executor stays a pure "do it once, now" component.
 """
 
 from __future__ import annotations
@@ -19,8 +25,6 @@ from taskflow.core.events import EventBus, RunFailed, RunStarted, RunSucceeded
 from taskflow.core.ports import Clock
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_MAX_CONCURRENT = 4
 
 Handler = Callable[..., Awaitable[object]]
 """``await handler(**params)``. The core never imports the handler registry: the
@@ -48,7 +52,7 @@ class Job:
 
 
 class Executor:
-    """Runs jobs with at most ``max_concurrent`` handlers active at once.
+    """Runs each submitted job immediately; the caller decides how many at once.
 
     Error classification:
 
@@ -65,10 +69,12 @@ class Executor:
     Cancellation (``CancelledError``) is not a failure: it propagates and no outcome
     is published — the coordinator that cancelled the run records it.
 
-    The timeout covers only the handler, not the wait for a free slot: otherwise a
-    busy executor would time out jobs that never got to run. And a timeout cannot stop
-    code that ``asyncio.to_thread`` already handed to a thread: the coroutine is
-    abandoned, but the thread runs on to completion.
+    Time: ``started_at`` / ``finished_at`` come from ``clock.wall()`` (they are
+    stored), ``duration`` from the difference of two ``clock.now()`` readings (it must
+    survive a wall-clock jump during the run).
+
+    A timeout cannot stop code that ``asyncio.to_thread`` already handed to a thread:
+    the coroutine is abandoned, but the thread runs on to completion.
     """
 
     def __init__(
@@ -76,27 +82,16 @@ class Executor:
         handlers: Mapping[str, Handler],
         bus: EventBus,
         clock: Clock,
-        *,
-        max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     ) -> None:
-        if max_concurrent < 1:
-            raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
         self._handlers = handlers
         self._bus = bus
         self._clock = clock
-        self._semaphore = asyncio.Semaphore(max_concurrent)
-        self._running = 0
         # Same reason as in Scheduler: the loop holds tasks weakly.
         self._in_flight: set[asyncio.Task[Outcome]] = set()
 
     @property
-    def running(self) -> int:
-        """Handlers executing right now (holding a slot)."""
-        return self._running
-
-    @property
     def in_flight(self) -> int:
-        """Jobs passed to ``submit`` and not finished, waiting for a slot included."""
+        """Jobs passed to ``submit`` whose task has not finished yet."""
         return len(self._in_flight)
 
     def submit(self, job: Job) -> asyncio.Task[Outcome]:
@@ -110,26 +105,15 @@ class Executor:
         return task
 
     async def execute(self, job: Job) -> Outcome:
-        """Wait for a slot, run the handler, publish and return the outcome."""
-        async with self._semaphore:
-            # Published only after a slot is taken: "started" means the handler is
-            # really running, so the forecaster measures run time, not queue time.
-            started_at = self._clock.now()
-            await self._bus.publish(
-                RunStarted(**_ids(job), started_at=started_at),
-            )
-            logger.info("run started", extra=_log_fields(job))
-            self._running += 1
-            try:
-                outcome = await self._run_handler(job, started_at)
-            finally:
-                self._running -= 1
-        # Outside the semaphore: the next job starts while subscribers (coordinator,
-        # storage) react to this outcome.
+        """Run the handler, publish and return the outcome."""
+        start = _Start(mono=self._clock.now(), wall=self._clock.wall())
+        await self._bus.publish(RunStarted(**_ids(job), started_at=start.wall))
+        logger.info("run started", extra=_log_fields(job))
+        outcome = await self._run_handler(job, start)
         await self._bus.publish(outcome)
         return outcome
 
-    async def _run_handler(self, job: Job, started_at: float) -> Outcome:
+    async def _run_handler(self, job: Job, start: _Start) -> Outcome:
         try:
             handler = self._handlers.get(job.handler)
             if handler is None:
@@ -139,28 +123,38 @@ class Executor:
             # wait_for's own TimeoutError has no message; one raised by the handler
             # may. Both are retryable.
             error = str(exc) or f"timed out after {job.timeout:g}s"
-            return self._failed(job, started_at, f"TimeoutError: {error}", retryable=True)
+            return self._failed(job, start, f"TimeoutError: {error}", retryable=True)
         except TransientError as exc:
-            return self._failed(job, started_at, _describe(exc), retryable=True)
+            return self._failed(job, start, _describe(exc), retryable=True)
         except PermanentError as exc:
-            return self._failed(job, started_at, _describe(exc), retryable=False)
+            return self._failed(job, start, _describe(exc), retryable=False)
         except Exception as exc:
             # Exception, not BaseException: CancelledError must propagate.
             logger.exception("handler raised an unclassified error", extra=_log_fields(job))
-            return self._failed(job, started_at, _describe(exc), retryable=True)
+            return self._failed(job, start, _describe(exc), retryable=True)
 
         logger.info("run succeeded", extra=_log_fields(job))
-        return RunSucceeded(**_ids(job), started_at=started_at, finished_at=self._clock.now())
+        finished_at, duration = self._finish(start)
+        return RunSucceeded(
+            **_ids(job), started_at=start.wall, finished_at=finished_at, duration=duration
+        )
 
-    def _failed(self, job: Job, started_at: float, error: str, *, retryable: bool) -> RunFailed:
+    def _failed(self, job: Job, start: _Start, error: str, *, retryable: bool) -> RunFailed:
         logger.warning("run failed: %s", error, extra={**_log_fields(job), "retryable": retryable})
+        finished_at, duration = self._finish(start)
         return RunFailed(
             **_ids(job),
-            started_at=started_at,
-            finished_at=self._clock.now(),
+            started_at=start.wall,
+            finished_at=finished_at,
+            duration=duration,
             error=error,
             retryable=retryable,
         )
+
+    def _finish(self, start: _Start) -> tuple[float, float]:
+        """``(finished_at, duration)``: the end on the wall scale, the length on the
+        monotonic one."""
+        return self._clock.wall(), self._clock.now() - start.mono
 
     def _on_task_done(self, task: asyncio.Task[Outcome]) -> None:
         self._in_flight.discard(task)
@@ -169,6 +163,14 @@ class Executor:
         exc = task.exception()
         if exc is not None:
             logger.error("executor task crashed: %s", task.get_name(), exc_info=exc)
+
+
+@dataclass(frozen=True, slots=True)
+class _Start:
+    """The start of a run read on both scales at once."""
+
+    mono: float
+    wall: float
 
 
 def _ids(job: Job) -> dict[str, Any]:

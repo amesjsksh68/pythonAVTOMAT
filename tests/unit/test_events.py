@@ -18,7 +18,13 @@ from taskflow.models import RunStatus
 
 STARTED = RunStarted(run_id=1, pipeline_run_id=10, task_id="a", attempt=1, started_at=0.0)
 SUCCEEDED = RunSucceeded(
-    run_id=1, pipeline_run_id=10, task_id="a", attempt=1, started_at=2.0, finished_at=5.5
+    run_id=1,
+    pipeline_run_id=10,
+    task_id="a",
+    attempt=1,
+    started_at=2.0,
+    finished_at=5.5,
+    duration=3.5,
 )
 FINISHED = PipelineFinished(
     pipeline_run_id=10, root_task="a", status=RunStatus.SUCCESS, finished_at=6.0
@@ -150,8 +156,19 @@ def test_events_are_immutable_values() -> None:
     )
 
 
-def test_run_succeeded_duration() -> None:
-    assert SUCCEEDED.duration == 3.5
+def test_duration_is_independent_of_wall_timestamps() -> None:
+    # A wall-clock jump during the run: the stamps disagree with the measured time,
+    # and the event keeps both as they are instead of deriving one from the other.
+    jumped = RunSucceeded(
+        run_id=1,
+        pipeline_run_id=10,
+        task_id="a",
+        attempt=1,
+        started_at=1_000.0,
+        finished_at=1_000.0 - 3_600.0 + 3.0,
+        duration=3.0,
+    )
+    assert jumped.duration == 3.0
 
 
 def test_run_failed_carries_classification() -> None:
@@ -162,6 +179,7 @@ def test_run_failed_carries_classification() -> None:
         attempt=2,
         started_at=0.0,
         finished_at=1.0,
+        duration=1.0,
         error="TimeoutError",
         retryable=True,
     )
