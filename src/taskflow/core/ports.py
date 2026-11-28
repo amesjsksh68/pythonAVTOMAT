@@ -4,7 +4,6 @@ The core depends on these Protocols, never on concrete adapters; implementations
 wired in ``main.py`` (dependency inversion). Structural typing means adapters do not
 inherit from anything — a test fake only has to have the right methods.
 
-``Notifier`` joins this module together with the notifiers.
 """
 
 from __future__ import annotations
@@ -124,3 +123,13 @@ class TaskRepository(Protocol):
     async def delete_task(self, task_id: str) -> None:
         """Delete by id; deleting a missing id is a no-op. Run history is kept."""
         ...
+
+
+class Notifier(Protocol):
+    """Delivers a text message where people will read it (console, Telegram).
+
+    Knows *how* to send, never *when*: which events become messages is decided by the
+    subscriber that uses it (``notify/alerts.py``).
+    """
+
+    async def send(self, text: str) -> None: ...
