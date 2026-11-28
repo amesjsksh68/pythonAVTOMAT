@@ -103,6 +103,15 @@ class RunRepository(Protocol):
         """
         ...
 
+    async def run_duration_history(self, limit: int = 50) -> list[dict[str, float]]:
+        """Last ``limit`` complete successful pipeline runs, each as {task_id: duration}.
+
+        Used at startup to warm up the Monte Carlo engine's bootstrap pool.
+        Only SUCCESS pipeline runs where every task also succeeded are included.
+        Oldest run first within the returned list.
+        """
+        ...
+
     async def save_forecast_snapshot(
         self,
         *,

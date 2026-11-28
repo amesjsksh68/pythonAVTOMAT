@@ -8,6 +8,13 @@ Snapshot saving (PLAN.md 5.9.7): when a run crosses the 25 / 50 / 75 %
 completion milestones, six snapshots (CPM x simulation x 3 strategies) are
 written to ``forecast_snapshots`` via the RunRepository port.
 
+Stage 5b adds:
+  - ``conditional_remaining``: data-driven remaining estimate (with heuristic
+    fallback when fewer than 3 survivors).
+  - Additional "sim_cond_remaining" snapshots for the remaining-method comparison.
+  - ``MonteCarloEngine`` integration: p50/p90 and deadline_probability in
+    PipelineForecast; three "montecarlo" snapshots (p10/p50/p90) per milestone.
+
 Time accounting:
   ``finished_at`` dict holds wall-clock finish times (seconds).
   ``running_since``  dict holds the ``clock.now()`` reading at the moment
@@ -18,6 +25,7 @@ Time accounting:
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -35,12 +43,14 @@ from taskflow.core.events import (
 )
 from taskflow.core.forecast.critical_path import critical_path
 from taskflow.core.forecast.estimator import DurationEstimator
-from taskflow.core.forecast.remaining import heuristic_remaining
+from taskflow.core.forecast.montecarlo import MonteCarloEngine
+from taskflow.core.forecast.remaining import conditional_remaining, heuristic_remaining
 from taskflow.core.forecast.simulator import simulate
 from taskflow.core.forecast.sla import SlaTracker
 from taskflow.core.policies import Priority
 from taskflow.core.ports import Clock, RunRepository
 from taskflow.core.registry import PipelineSpec
+from taskflow.models import RunStatus
 
 if TYPE_CHECKING:
     pass
@@ -49,6 +59,10 @@ logger = logging.getLogger(__name__)
 
 _MILESTONES = (0.25, 0.5, 0.75)
 _STRATEGIES: tuple[Literal["median", "ewma", "p90"], ...] = ("median", "ewma", "p90")
+# How many complete pipeline runs to keep for MC bootstrap.
+_RUN_HISTORY_SIZE = 50
+# Minimum samples in the conditional remaining tail before using it.
+_COND_MIN_TAIL = 3
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,8 @@ class PipelineForecast:
     ``cpm_finish_at``: critical-path lower bound (ignores worker limit).
     ``confidence``: minimum confidence across tasks on the critical path.
     ``preliminary``: True when confidence == "low" (little history).
+    ``p50_at``, ``p90_at``: Monte Carlo quantiles (None when MC is not wired).
+    ``deadline_probability``: MC probability of finishing before the deadline.
     """
 
     finish_at: float
@@ -106,6 +122,9 @@ class Forecaster:
 
     ``workers`` must match the coordinator's ``max_concurrent`` so the
     simulator uses the same constraint as the real dispatcher (PLAN.md 3.2.6).
+
+    ``mc_engine`` is optional (stage 5b).  When provided, every forecast
+    includes p50/p90 and deadline_probability from Monte Carlo.
     """
 
     def __init__(
@@ -120,6 +139,7 @@ class Forecaster:
         remaining_k: float = 0.25,
         recovered_margin_sec: float = 120.0,
         renotify_delta_sec: float = 300.0,
+        mc_engine: MonteCarloEngine | None = None,
     ) -> None:
         self._estimator = estimator
         self._repo = repo
@@ -130,10 +150,14 @@ class Forecaster:
         self._remaining_k = remaining_k
         self._recovered_margin_sec = recovered_margin_sec
         self._renotify_delta_sec = renotify_delta_sec
+        self._mc_engine = mc_engine
         self._run_states: dict[int, _RunState] = {}
         self._forecasts: dict[int, PipelineForecast] = {}
         self._sla_trackers: dict[int, SlaTracker] = {}
-        # Bus reference is kept so subscribe() is idempotent-safe.
+        # Per-run accumulator for MC bootstrap (task_id -> duration within one run).
+        self._pipeline_durations: dict[int, dict[str, float]] = {}
+        # Completed successful runs for MC bootstrap, oldest first.
+        self._run_history: deque[dict[str, float]] = deque(maxlen=_RUN_HISTORY_SIZE)
         self._bus: EventBus | None = None
 
     def subscribe(self, bus: EventBus) -> None:
@@ -157,6 +181,13 @@ class Forecaster:
                     self._estimator.add_duration(task_id, d)
         except Exception:
             logger.exception("warm_up failed; forecasts will start with low confidence")
+        if self._mc_engine is not None:
+            try:
+                run_history = await self._repo.run_duration_history()
+                for run in run_history:
+                    self._run_history.append(run)
+            except Exception:
+                logger.exception("warm_up: run_duration_history failed; MC bootstrap starts empty")
 
     # -- subscribers ------------------------------------------------------------------
 
@@ -181,6 +212,10 @@ class Forecaster:
             state.finished_at[event.task_id] = event.finished_at
             # Only SUCCESS durations feed the estimator.
             self._estimator.add_duration(event.task_id, event.duration)
+            # Accumulate for MC bootstrap.
+            self._pipeline_durations.setdefault(event.pipeline_run_id, {})[event.task_id] = (
+                event.duration
+            )
             self._recalculate(state)
             await self._maybe_save_snapshots(state)
             await self._check_sla(state)
@@ -213,6 +248,12 @@ class Forecaster:
             )
 
     def _on_finished(self, event: PipelineFinished) -> None:
+        # Save complete successful run to MC bootstrap pool.
+        if event.status is RunStatus.SUCCESS:
+            run_dur = self._pipeline_durations.get(event.pipeline_run_id)
+            if run_dur:
+                self._run_history.append(run_dur)
+        self._pipeline_durations.pop(event.pipeline_run_id, None)
         self._run_states.pop(event.pipeline_run_id, None)
         self._sla_trackers.pop(event.pipeline_run_id, None)
         # Keep the last forecast; the API may still want it after the run ends.
@@ -229,7 +270,6 @@ class Forecaster:
         # Register all tasks so the estimator knows handler/timeout for fallback.
         for task_id, task in spec.tasks.items():
             self._estimator.register_task(task_id, task.handler, task.timeout)
-        # Find the deadline from the pipeline run's spec root task.
         state = _RunState(run_id=pipeline_run_id, spec=spec, deadline=None)
         self._run_states[pipeline_run_id] = state
         return state
@@ -240,19 +280,38 @@ class Forecaster:
         except Exception:
             logger.exception("forecast: _recalculate failed", extra={"run_id": state.run_id})
 
+    def _compute_running_until(
+        self,
+        state: _RunState,
+        now_wall: float,
+        now_mono: float,
+        *,
+        use_conditional: bool,
+    ) -> dict[str, float]:
+        """Compute estimated wall-clock finish time for each running task."""
+        running_until: dict[str, float] = {}
+        for task_id, mono_start in state.running_since.items():
+            est = self._estimator.estimate(task_id)
+            elapsed = now_mono - mono_start
+            if use_conditional:
+                stats = self._estimator.get_stats(task_id)
+                samples = list(stats.samples()) if stats else []
+                rem = conditional_remaining(elapsed, samples, min_tail=_COND_MIN_TAIL)
+                if rem is None:
+                    rem = heuristic_remaining(elapsed, est.duration, self._remaining_k)
+            else:
+                rem = heuristic_remaining(elapsed, est.duration, self._remaining_k)
+            running_until[task_id] = now_wall + rem
+        return running_until
+
     def _compute_forecast(self, state: _RunState) -> PipelineForecast:
         dag = state.spec.dag
         order = topo_sort(dag.children)
         now_wall = self._clock.wall()
         now_mono = self._clock.now()
 
-        # running_until: estimated wall-clock finish for each running task.
-        running_until: dict[str, float] = {}
-        for task_id, mono_start in state.running_since.items():
-            est = self._estimator.estimate(task_id)
-            elapsed = now_mono - mono_start
-            remaining = heuristic_remaining(elapsed, est.duration, self._remaining_k)
-            running_until[task_id] = now_wall + remaining
+        # Use conditional remaining when history is available; heuristic as fallback.
+        running_until = self._compute_running_until(state, now_wall, now_mono, use_conditional=True)
 
         def duration(task_id: str) -> float:
             return self._estimator.estimate(task_id).duration
@@ -283,6 +342,36 @@ class Forecaster:
         confidence = _min_confidence(cp, self._estimator)
         preliminary = confidence == "low"
 
+        p50_at: float | None = None
+        p90_at: float | None = None
+        deadline_prob: float | None = None
+
+        if self._mc_engine is not None:
+            task_samples = {
+                tid: list(stats.samples())
+                for tid, stats in (
+                    (t, self._estimator.get_stats(t))
+                    for t in dag.children
+                    if t not in state.finished_at and t not in state.running_since
+                )
+                if stats is not None
+            }
+            mc = self._mc_engine.run(
+                dag.children,
+                dag.parents,
+                self._workers,
+                state.finished_at,
+                running_until,
+                task_samples=task_samples,
+                run_history=list(self._run_history),
+                priority=self._priority,
+                now=now_wall,
+                deadline=state.deadline,
+            )
+            p50_at = mc.p50_at
+            p90_at = mc.p90_at
+            deadline_prob = mc.deadline_probability
+
         return PipelineForecast(
             finish_at=sim_result.finish_at,
             cpm_finish_at=cpm_result.finish_at,
@@ -290,10 +379,19 @@ class Forecaster:
             bottleneck=bottleneck,
             confidence=confidence,
             preliminary=preliminary,
+            p50_at=p50_at,
+            p90_at=p90_at,
+            deadline_probability=deadline_prob,
         )
 
     async def _maybe_save_snapshots(self, state: _RunState) -> None:
-        """Save 6 forecast snapshots at the 25/50/75 % completion milestones."""
+        """Save forecast snapshots at the 25/50/75 % completion milestones.
+
+        Saves per milestone:
+        - 6 snapshots: (cpm | simulation) x (median | ewma | p90)
+        - 3 snapshots: sim_cond_remaining x (median | ewma | p90)
+        - 3 snapshots: montecarlo x (p10 | p50 | p90) when MC is wired
+        """
         progress = state.progress
         for milestone in _MILESTONES:
             if milestone in state.saved_milestones:
@@ -301,15 +399,16 @@ class Forecaster:
             if progress >= milestone:
                 state.saved_milestones.add(milestone)
                 now_wall = self._clock.wall()
+                now_mono = self._clock.now()
                 dag = state.spec.dag
                 order = topo_sort(dag.children)
-                now_mono = self._clock.now()
-                running_until: dict[str, float] = {}
-                for tid, mono_start in state.running_since.items():
-                    est = self._estimator.estimate(tid)
-                    elapsed = now_mono - mono_start
-                    remaining = heuristic_remaining(elapsed, est.duration, self._remaining_k)
-                    running_until[tid] = now_wall + remaining
+
+                running_until_h = self._compute_running_until(
+                    state, now_wall, now_mono, use_conditional=False
+                )
+                running_until_c = self._compute_running_until(
+                    state, now_wall, now_mono, use_conditional=True
+                )
 
                 for strategy in _STRATEGIES:
 
@@ -326,27 +425,79 @@ class Forecaster:
                         dur,
                         now_wall,
                         finished_at=state.finished_at,
-                        running_until=running_until,
+                        running_until=running_until_h,
                     ).finish_at
 
-                    sim_f = simulate(
+                    sim_h_f = simulate(
                         dag.children,
                         dag.parents,
                         self._workers,
                         finished_at=state.finished_at,
-                        running_until=running_until,
+                        running_until=running_until_h,
                         duration=dur,
                         priority=self._priority,
                         now=now_wall,
                     ).finish_at
 
-                    for method, predicted in (("cpm", cpm_f), ("simulation", sim_f)):
+                    sim_c_f = simulate(
+                        dag.children,
+                        dag.parents,
+                        self._workers,
+                        finished_at=state.finished_at,
+                        running_until=running_until_c,
+                        duration=dur,
+                        priority=self._priority,
+                        now=now_wall,
+                    ).finish_at
+
+                    for method, predicted in (
+                        ("cpm", cpm_f),
+                        ("simulation", sim_h_f),
+                        ("sim_cond_remaining", sim_c_f),
+                    ):
                         await self._repo.save_forecast_snapshot(
                             pipeline_run_id=state.run_id,
                             taken_at=now_wall,
                             progress=milestone,
                             method=method,
                             strategy=strategy,
+                            predicted_finish_at=predicted,
+                        )
+
+                # Monte Carlo snapshots (not strategy-keyed; use p10/p50/p90 as strategy).
+                if self._mc_engine is not None:
+                    task_samples = {
+                        tid: list(stats.samples())
+                        for tid, stats in (
+                            (t, self._estimator.get_stats(t))
+                            for t in dag.children
+                            if t not in state.finished_at and t not in state.running_since
+                        )
+                        if stats is not None
+                    }
+                    mc = self._mc_engine.run(
+                        dag.children,
+                        dag.parents,
+                        self._workers,
+                        state.finished_at,
+                        running_until_c,
+                        task_samples=task_samples,
+                        run_history=list(self._run_history),
+                        priority=self._priority,
+                        now=now_wall,
+                        deadline=state.deadline,
+                    )
+                    for quantile_label, predicted in (
+                        ("p10", mc.p10_at),
+                        ("p50", mc.p50_at),
+                        ("p90", mc.p90_at),
+                    ):
+                        await self._repo.save_forecast_snapshot(
+                            pipeline_run_id=state.run_id,
+                            taken_at=now_wall,
+                            progress=milestone,
+                            method="montecarlo",
+                            strategy=quantile_label,
                             predicted_finish_at=predicted,
                         )
 
@@ -371,6 +522,7 @@ class Forecaster:
                     late_by=result.late_by,
                     bottleneck=forecast.bottleneck,
                     preliminary=result.preliminary,
+                    deadline_probability=forecast.deadline_probability,
                 )
             )
         elif result.action == "recovered":
