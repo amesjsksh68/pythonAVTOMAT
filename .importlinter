@@ -13,8 +13,8 @@ forbidden_modules =
     taskflow.notify
     taskflow.handlers
     taskflow.worker
-# taskflow.main and taskflow.config are added here once those modules exist:
-# import-linter refuses to run with contracts on missing modules.
+    taskflow.main
+    taskflow.config
 
 [importlinter:contract:core-no-io-libraries]
 name = core does not use web, database or HTTP libraries directly
