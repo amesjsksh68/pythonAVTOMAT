@@ -82,6 +82,10 @@ class RunRepository(Protocol):
         """Pipeline runs still RUNNING (the process stopped mid-run), oldest first."""
         ...
 
+    async def last_pipeline_started_at(self, root_task: str) -> float | None:
+        """When the latest run of ``root_task`` started; ``None`` if it never ran."""
+        ...
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         """Task runs of one pipeline run, in creation order."""
         ...

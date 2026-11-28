@@ -191,6 +191,13 @@ class SqliteStorage:
         )
         return [PipelineRun.model_validate(dict(row)) for row in rows]
 
+    async def last_pipeline_started_at(self, root_task: str) -> float | None:
+        rows = await self._fetch(
+            "SELECT MAX(started_at) FROM pipeline_runs WHERE root_task = ?", (root_task,)
+        )
+        last: float | None = rows[0][0]
+        return last
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         rows = await self._fetch(
             f"SELECT {_TASK_RUN_COLUMNS} FROM task_runs WHERE pipeline_run_id = ? ORDER BY id",

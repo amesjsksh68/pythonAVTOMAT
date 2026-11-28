@@ -82,6 +82,10 @@ class InMemoryRunRepository:
     async def unfinished_pipeline_runs(self) -> list[PipelineRun]:
         return [p for p in self._pipelines.values() if p.status is RunStatus.RUNNING]
 
+    async def last_pipeline_started_at(self, root_task: str) -> float | None:
+        starts = [p.started_at for p in self._pipelines.values() if p.root_task == root_task]
+        return max(starts, default=None)
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         return [r for r in self._task_runs.values() if r.pipeline_run_id == pipeline_run_id]
 

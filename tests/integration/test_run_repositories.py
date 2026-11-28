@@ -159,3 +159,15 @@ async def test_failed_pipeline_creation_leaves_nothing_behind(tmp_path: Path) ->
 async def test_sqlite_needs_start(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="not started"):
         await SqliteStorage(tmp_path / "runs.db").get_pipeline_run(1)
+
+
+async def test_unfinished_runs_and_last_start_per_root(repo: RunRepository) -> None:
+    done, _ = await repo.create_pipeline_run(root_task="fetch", started_at=1.0, deadline_at=None)
+    await repo.save_pipeline_run(done.model_copy(update={"status": S.SUCCESS}))
+    going, _ = await repo.create_pipeline_run(root_task="fetch", started_at=5.0, deadline_at=None)
+    other, _ = await repo.create_pipeline_run(root_task="other", started_at=3.0, deadline_at=None)
+
+    assert await repo.unfinished_pipeline_runs() == [going, other]
+    assert await repo.last_pipeline_started_at("fetch") == 5.0
+    assert await repo.last_pipeline_started_at("other") == 3.0
+    assert await repo.last_pipeline_started_at("never") is None

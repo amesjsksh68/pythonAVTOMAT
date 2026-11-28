@@ -55,8 +55,8 @@ import heapq
 import itertools
 import logging
 import random
-from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections import Counter, deque
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -76,11 +76,11 @@ from taskflow.core.events import (
 )
 from taskflow.core.executor import Job, Outcome
 from taskflow.core.policies import Priority, fifo
-from taskflow.core.ports import Clock, RunRepository, TaskRepository
+from taskflow.core.ports import Clock, RunRepository, StoredTask, TaskRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
 from taskflow.core.retry import backoff_delay, should_retry
 from taskflow.core.states import is_terminal, transition
-from taskflow.core.ticks import deadline_after, next_tick
+from taskflow.core.ticks import deadline_after, missed_ticks, next_tick
 from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,8 @@ DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_MAX_ACTIVE_RUNS = 1
 RETRY_PREFIX = "retry:"
 INTERRUPTED = "interrupted: the service stopped during this attempt"
+MAX_CATCHUP = 10
+"""At most this many missed ticks of a ``catchup`` root are run (PLAN.md 5.10)."""
 
 _WAITING = frozenset({RunStatus.PENDING, RunStatus.RETRYING})
 """Statuses of a task run that may sit in the ready queue."""
@@ -105,6 +107,8 @@ class Timer(Protocol):
     it calls back ``Coordinator.on_due(key)`` when a key is due."""
 
     def schedule(self, key: str, run_at: float) -> None: ...
+
+    def schedule_many(self, items: Iterable[tuple[str, float]]) -> None: ...
 
     def cancel(self, key: str) -> bool: ...
 
@@ -225,6 +229,8 @@ class Coordinator:
         """Booked retry key -> (pipeline_run_id, task_id)."""
         self._tick_wall: dict[str, float] = {}
         """Root -> wall time of its booked tick (the grid interval ticks stay on)."""
+        self._backlog: dict[str, deque[float]] = {}
+        """Root -> wall times of ticks waiting to run, oldest first (``catchup``)."""
         # The loop holds tasks weakly; keep attempts alive until they finish.
         self._attempts: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -275,8 +281,12 @@ class Coordinator:
         """Wall time of the booked tick of a root, if any."""
         return self._tick_wall.get(task_id)
 
-    async def start_pipeline(self, root: str) -> PipelineRun:
+    async def start_pipeline(self, root: str, *, scheduled_for: float | None = None) -> PipelineRun:
         """Start a run of the pipeline rooted at ``root``.
+
+        ``scheduled_for`` is the wall time of the tick this run is for (``None`` for a
+        manual trigger). The deadline is counted from it, so a catch-up run of the
+        09:00 tick started at 12:00 is due at 09:30 — late already, which is the truth.
 
         ``TaskNotFound`` / ``NotARoot`` from the registry; ``PipelineAlreadyRunning``
         if ``root`` already has ``max_active_runs`` unfinished runs.
@@ -292,7 +302,9 @@ class Coordinator:
             record, root_run = await self._repo.create_pipeline_run(
                 root_task=root,
                 started_at=started_at,
-                deadline_at=_deadline(spec.tasks[root], started_at),
+                deadline_at=_deadline(
+                    spec.tasks[root], started_at if scheduled_for is None else scheduled_for
+                ),
             )
         except BaseException:
             self._release_root(root)
@@ -355,7 +367,8 @@ class Coordinator:
            have attempts left, FAILED otherwise.
         3. Rebuild the ``PipelineState`` of every unfinished run and put its ready
            tasks into the dispatcher's queue.
-        4. Book the ticks of every root.
+        4. Book the next tick of every root, all at once (one ``heapify``); queue the
+           missed ticks of ``catchup`` roots and start them in order.
 
         Call once, before the scheduler loop and the API start: nothing else may touch
         the coordinator while it runs.
@@ -364,8 +377,9 @@ class Coordinator:
         self._registry.load(s.definition for s in stored)
         for record in await self._repo.unfinished_pipeline_runs():
             await self._resume(record)
-        for task in self._registry.all():
-            self._sync_ticks(task.id)
+        await self._book_startup_ticks(stored)
+        for root in sorted(self._backlog):
+            await self._drain_backlog(root)
 
     # -- recovery ---------------------------------------------------------------------
 
@@ -522,6 +536,7 @@ class Coordinator:
         if task is None or task.schedule is None or not task.enabled:
             self._timer.cancel(task_id)
             self._tick_wall.pop(task_id, None)
+            self._backlog.pop(task_id, None)
             return
         self._plan_tick(task, previous=None)
 
@@ -544,10 +559,70 @@ class Coordinator:
         if task is None or task.schedule is None or not task.enabled:
             return  # deleted or disabled after the tick was booked
         self._plan_tick(task, previous)
+        tick = self._clock.wall() if previous is None else previous
+        backlog = self._backlog.get(task_id)
+        if backlog:
+            # Catch-up runs are still queued: this tick waits behind them, in order.
+            backlog.append(tick)
+            await self._drain_backlog(task_id)
+            return
         try:
-            await self.start_pipeline(task_id)
+            await self.start_pipeline(task_id, scheduled_for=tick)
         except PipelineAlreadyRunning:
             logger.info("tick skipped: previous run still active", extra={"task_id": task_id})
+
+    async def _book_startup_ticks(self, stored: list[StoredTask]) -> None:
+        """Plan every root's ticks from the last moment it is known to have fired.
+
+        That moment (the *anchor*) is the start of its latest run, or its registration
+        if it never ran. It keeps interval roots on their grid across a restart, tells
+        whether a ``once`` root already fired, and bounds what was missed while the
+        service was down: ticks in ``(anchor, now]``.
+
+        * ``catchup=False`` — missed ticks are dropped; the next tick is the first
+          one after now.
+        * ``catchup=True`` — the latest ``MAX_CATCHUP`` missed ticks are queued and run
+          one after another (as ``max_active_runs`` allows), oldest first.
+
+        A manual trigger moves the anchor too. That can hide a tick only if it was
+        triggered *after* the tick it would hide, i.e. the work was done anyway.
+        """
+        now_wall, now = self._clock.wall(), self._clock.now()
+        bookings: list[tuple[str, float]] = []
+        for entry in stored:
+            task = entry.definition
+            if task.schedule is None or not task.enabled:
+                continue
+            last_start = await self._repo.last_pipeline_started_at(task.id)
+            anchor = entry.created_at if last_start is None else max(last_start, entry.created_at)
+            if task.catchup:
+                missed = missed_ticks(
+                    task.schedule, since=anchor, until=now_wall, limit=MAX_CATCHUP
+                )
+                if missed:
+                    self._backlog[task.id] = deque(missed, maxlen=MAX_CATCHUP)
+                    logger.info(
+                        "catching up %d missed tick(s)", len(missed), extra={"task_id": task.id}
+                    )
+            tick = next_tick(task.schedule, after=now_wall, previous=anchor)
+            if tick is not None:
+                self._tick_wall[task.id] = tick
+                bookings.append((task.id, now + (tick - now_wall)))
+        self._timer.schedule_many(bookings)
+
+    async def _drain_backlog(self, root: str) -> None:
+        """Start queued catch-up ticks of ``root`` while ``max_active_runs`` allows.
+
+        Called after startup and whenever a run of ``root`` finishes. Safe to call
+        twice at once: ``start_pipeline`` reserves its slot before its first ``await``.
+        A queue never outlives its root: deleting the root, disabling it or removing
+        its schedule drops the queue in ``_sync_ticks``.
+        """
+        backlog = self._backlog.get(root)
+        while backlog and self._active_by_root[root] < self._max_active_runs:
+            await self.start_pipeline(root, scheduled_for=backlog.popleft())
+        if not backlog:
+            self._backlog.pop(root, None)
 
     # -- dispatcher -------------------------------------------------------------------
 
@@ -810,6 +885,7 @@ class Coordinator:
                 finished_at=finished_at,
             )
         )
+        await self._drain_backlog(state.spec.root)
 
     def _release_root(self, root: str) -> None:
         self._active_by_root[root] -= 1
