@@ -1,11 +1,15 @@
-"""``/dag``: the dependency graph as JSON or Mermaid, optionally with a run's statuses."""
+"""``/dag``: the dependency graph as JSON or Mermaid, optionally with a run's statuses.
+``/ui``: a static page that draws a run with that Mermaid text.
+"""
 
 from __future__ import annotations
 
+from functools import cache
+from importlib import resources
 from typing import Any, Literal
 
 from fastapi import APIRouter
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from taskflow.api.app import Core, CoreDep
 from taskflow.api.mermaid import to_mermaid
@@ -52,3 +56,14 @@ def _as_json(core: Core, statuses: dict[str, RunStatus] | None) -> dict[str, Any
         for child in sorted(dag.children[parent])
     ]
     return {"nodes": nodes, "edges": edges}
+
+
+@router.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+async def ui() -> HTMLResponse:
+    """One static page; it reads ``/runs``, ``/pipelines/{id}`` and ``/dag`` itself."""
+    return HTMLResponse(_ui_page())
+
+
+@cache
+def _ui_page() -> str:
+    return resources.files("taskflow.api").joinpath("static/ui.html").read_text("utf-8")

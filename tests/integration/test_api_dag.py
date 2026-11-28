@@ -57,3 +57,12 @@ def test_unknown_format_is_422_and_unknown_run_is_404(client: TestClient) -> Non
     response = client.get("/dag", params={"run_id": 999})
     assert response.status_code == 404
     assert response.json()["error"] == "pipeline_not_found"
+
+
+def test_ui_page_is_served(client: TestClient) -> None:
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "mermaid" in response.text
+    assert "/dag?format=mermaid&run_id=" in response.text
