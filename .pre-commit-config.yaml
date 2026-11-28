@@ -1,0 +1,35 @@
+# All hooks run the tools pinned in uv.lock, so pre-commit, CI and the IDE agree on versions.
+# Install once: `uv run pre-commit install`.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types: [python]
+      - id: mypy
+        name: mypy
+        # Whole-project run: mypy needs the full import graph to check strictly.
+        entry: uv run mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: import-linter
+        name: import-linter
+        # -X utf8: import-linter's rich output crashes on the Windows cp1251 console.
+        entry: uv run python -X utf8 -c "import sys; from importlinter.cli import lint_imports_command as c; sys.exit(c())"
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: pytest
+        name: pytest
+        entry: uv run pytest -q
+        language: system
+        types: [python]
+        pass_filenames: false
