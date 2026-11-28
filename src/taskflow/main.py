@@ -8,6 +8,7 @@ get their real implementations, and the core gets wired to the API. Run with::
 
 from __future__ import annotations
 
+import logging
 import random
 from typing import Any
 
@@ -27,6 +28,7 @@ from taskflow.handlers import builtin  # noqa: F401  (registers built-in handler
 from taskflow.handlers.registry import HANDLERS, HandlerSpec, validation_context
 from taskflow.notify.alerts import Alerts
 from taskflow.notify.console import ConsoleNotifier
+from taskflow.notify.telegram import TelegramNotifier
 from taskflow.storage.sqlite import SqliteStorage
 
 
@@ -54,7 +56,7 @@ def build_core(
         repo, tasks = repo or storage, tasks or storage
     bus = EventBus()
     # Started after storage and stopped before it (resources stop in reverse order).
-    alerts = Alerts(notifier or ConsoleNotifier())
+    alerts = Alerts(notifier or make_notifier(settings))
     alerts.subscribe(bus)
     resources.append(alerts)
     registry = TaskRegistry()
@@ -90,6 +92,15 @@ def build_core(
     )
 
 
+def make_notifier(settings: Settings) -> Notifier:
+    """Telegram when a token is configured, the console otherwise (PLAN.md 5.12)."""
+    if settings.tg_token is None or settings.tg_chat_id is None:
+        return ConsoleNotifier()
+    return TelegramNotifier(settings.tg_token.get_secret_value(), settings.tg_chat_id)
+
+
 def create_app() -> FastAPI:
     """Factory for uvicorn (``--factory``): settings are read at startup, not import."""
+    # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     return create_api(build_core())

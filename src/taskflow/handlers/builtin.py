@@ -8,6 +8,8 @@ as retryable but logged with a traceback, since it is most likely a bug.
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import random
 
 import httpx
@@ -15,6 +17,9 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from taskflow.core.errors import PermanentError, TransientError
 from taskflow.handlers.registry import handler
+from taskflow.notify import telegram
+
+logger = logging.getLogger(__name__)
 
 # Handlers are adapters, not core, so a module-level RNG is acceptable here; tests
 # replace it via monkeypatch. The core never uses randomness without injection.
@@ -93,3 +98,34 @@ async def http_get(params: HttpGetParams) -> dict[str, int]:
     if status >= httpx.codes.BAD_REQUEST:
         raise PermanentError(f"HTTP {status} from {params.url}")
     return {"status_code": status, "bytes": len(response.content)}
+
+
+class SendTelegramParams(BaseModel):
+    text: str = Field(min_length=1)
+    chat_id: str | None = Field(None, description=f"defaults to ${telegram.CHAT_ENV}")
+
+
+@handler("send_telegram", SendTelegramParams)
+async def send_telegram(params: SendTelegramParams) -> dict[str, str]:
+    """Send ``text`` to a Telegram chat.
+
+    The token comes from the environment (``TASKFLOW_TG_TOKEN``), never from params:
+    params are stored in the database and shown by the API. Without a token the text
+    is logged instead — the same fallback the alerts use — so the demo pipeline runs
+    on a machine with no bot configured.
+    """
+    token = os.environ.get(telegram.TOKEN_ENV)
+    if not token:
+        logger.warning(
+            "send_telegram without %s, logged instead: %s", telegram.TOKEN_ENV, params.text
+        )
+        return {"delivered_to": "log"}
+    chat_id = params.chat_id or os.environ.get(telegram.CHAT_ENV)
+    if not chat_id:
+        raise PermanentError(f"no chat: pass chat_id or set {telegram.CHAT_ENV}")
+    try:
+        await telegram.send_message(token, chat_id, params.text)
+    except telegram.TelegramError as exc:
+        error = TransientError if exc.retryable else PermanentError
+        raise error(str(exc)) from None
+    return {"delivered_to": "telegram"}
