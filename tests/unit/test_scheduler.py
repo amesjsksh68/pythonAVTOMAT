@@ -1,4 +1,15 @@
+"""Heap mechanics, driven synchronously through ``pop_due`` (no event loop needed)."""
+
 from taskflow.core.scheduler import DEFAULT_COMPACT_MIN_GARBAGE, Entry, Scheduler
+from tests.fakes import FakeClock
+
+
+async def _never_called(key: str) -> None:
+    raise AssertionError(f"on_due must not run in heap-only tests: {key}")
+
+
+def make_scheduler(compact_min_garbage: int = DEFAULT_COMPACT_MIN_GARBAGE) -> Scheduler:
+    return Scheduler(FakeClock(), _never_called, compact_min_garbage=compact_min_garbage)
 
 
 def drain(scheduler: Scheduler, now: float) -> list[str]:
@@ -14,7 +25,7 @@ def test_entries_order_by_time_then_seq_ignoring_key() -> None:
 
 
 def test_pops_in_time_order() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     for key, t in [("c", 3.0), ("a", 1.0), ("b", 2.0)]:
         scheduler.schedule(key, t)
 
@@ -23,7 +34,7 @@ def test_pops_in_time_order() -> None:
 
 
 def test_fifo_for_equal_time() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     for key in ["first", "second", "third"]:
         scheduler.schedule(key, 5.0)
 
@@ -31,7 +42,7 @@ def test_fifo_for_equal_time() -> None:
 
 
 def test_nothing_due_before_run_at() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 5.0)
 
     assert scheduler.pop_due(4.99) is None
@@ -40,7 +51,7 @@ def test_nothing_due_before_run_at() -> None:
 
 
 def test_tracks_live_keys() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 5.0)
 
     assert "a" in scheduler
@@ -51,7 +62,7 @@ def test_tracks_live_keys() -> None:
 
 
 def test_cancelled_key_is_not_popped() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 1.0)
     scheduler.schedule("b", 2.0)
 
@@ -61,7 +72,7 @@ def test_cancelled_key_is_not_popped() -> None:
 
 
 def test_cancel_unknown_key_returns_false() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     assert scheduler.cancel("missing") is False
     scheduler.schedule("a", 1.0)
     scheduler.cancel("a")
@@ -69,7 +80,7 @@ def test_cancel_unknown_key_returns_false() -> None:
 
 
 def test_cancel_is_lazy_and_garbage_is_dropped_on_surfacing() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 1.0)
     scheduler.schedule("b", 2.0)
     scheduler.cancel("a")
@@ -84,7 +95,7 @@ def test_cancel_is_lazy_and_garbage_is_dropped_on_surfacing() -> None:
 
 
 def test_reschedule_replaces_tick_without_duplicate() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 10.0)
     scheduler.schedule("a", 20.0)
 
@@ -95,7 +106,7 @@ def test_reschedule_replaces_tick_without_duplicate() -> None:
 
 
 def test_reschedule_to_earlier_time() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     scheduler.schedule("a", 20.0)
     scheduler.schedule("a", 5.0)
 
@@ -104,7 +115,7 @@ def test_reschedule_to_earlier_time() -> None:
 
 
 def test_compaction_triggers_past_half_of_heap() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     for i in range(200):
         scheduler.schedule(f"k{i}", float(i))
 
@@ -120,7 +131,7 @@ def test_compaction_triggers_past_half_of_heap() -> None:
 
 
 def test_no_compaction_below_absolute_floor() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     for i in range(DEFAULT_COMPACT_MIN_GARBAGE + 1):
         scheduler.schedule(f"k{i}", float(i))
     # every entry dead (far more than half), but garbage == floor, not above it
@@ -130,7 +141,7 @@ def test_no_compaction_below_absolute_floor() -> None:
 
 
 def test_compaction_preserves_order_and_live_set() -> None:
-    scheduler = Scheduler(compact_min_garbage=4)
+    scheduler = make_scheduler(compact_min_garbage=4)
     # interleave times so survivors are scattered across the heap array
     for i in range(50):
         scheduler.schedule(f"k{i}", float((i * 37) % 50))
@@ -146,7 +157,7 @@ def test_compaction_preserves_order_and_live_set() -> None:
 
 
 def test_repeated_rescheduling_keeps_heap_bounded() -> None:
-    scheduler = Scheduler()
+    scheduler = make_scheduler()
     for i in range(10_000):
         scheduler.schedule("hot", float(i))
     # without compaction this would be 10 000 entries, one live
