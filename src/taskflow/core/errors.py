@@ -124,6 +124,38 @@ class NotARoot(TaskflowError):
         return {"root": self.root}
 
 
+class PipelineAlreadyRunning(TaskflowError):
+    """Starting another run would exceed ``max_active_runs`` for this root."""
+
+    code = "pipeline_running"
+
+    def __init__(self, root: str) -> None:
+        super().__init__(f"pipeline {root!r} already has the maximum number of active runs")
+        self.root = root
+
+
+class PipelineNotFound(TaskflowError):
+    code = "pipeline_not_found"
+
+    def __init__(self, pipeline_run_id: int) -> None:
+        super().__init__(f"pipeline run {pipeline_run_id} not found")
+        self.pipeline_run_id = pipeline_run_id
+
+
+class PipelineAlreadyFinished(TaskflowError):
+    """The run is over; there is nothing left to cancel."""
+
+    code = "pipeline_finished"
+
+    def __init__(self, pipeline_run_id: int, status: RunStatus) -> None:
+        super().__init__(f"pipeline run {pipeline_run_id} already finished: {status}")
+        self.pipeline_run_id = pipeline_run_id
+        self.status = status
+
+    def details(self) -> dict[str, object]:
+        return {"status": str(self.status)}
+
+
 class HandlerError(Exception):
     """Base class for failures a handler classifies itself."""
 

@@ -4,14 +4,15 @@ The core depends on these Protocols, never on concrete adapters; implementations
 wired in ``main.py`` (dependency inversion). Structural typing means adapters do not
 inherit from anything — a test fake only has to have the right methods.
 
-``RunRepository`` and ``Notifier`` join this module together with the models they
-operate on (stages 2-3).
+``Notifier`` joins this module in stage 4.
 """
 
 from __future__ import annotations
 
 import asyncio
 from typing import Protocol
+
+from taskflow.models import PipelineRun, RunStatus, TaskRun
 
 
 class Clock(Protocol):
@@ -39,4 +40,49 @@ class Clock(Protocol):
         If ``wakeup`` is already set, returns ``True`` immediately: callers rely on
         this to never miss a wake-up that happened before they started waiting.
         """
+        ...
+
+
+class RunRepository(Protocol):
+    """Persistence of pipeline and task runs.
+
+    Async because the real one (SQLite, stage 4) does I/O. Records are frozen pydantic
+    models: the coordinator changes one with ``model_copy`` and saves the whole record.
+    Ids are assigned by the repository, which is why creation returns the record.
+    """
+
+    async def create_pipeline_run(
+        self, *, root_task: str, started_at: float, deadline_at: float | None
+    ) -> tuple[PipelineRun, TaskRun]:
+        """Create a RUNNING pipeline run and the PENDING run of its root, atomically.
+
+        One transaction: a pipeline run without its root task run would never start
+        and never finish.
+        """
+        ...
+
+    async def create_task_run(
+        self, *, pipeline_run_id: int, task_id: str, status: RunStatus, scheduled_at: float
+    ) -> TaskRun:
+        """Create a task run (PENDING when it became ready, or born SKIPPED/CANCELLED)."""
+        ...
+
+    async def save_task_run(self, run: TaskRun) -> None:
+        """Overwrite the stored record with the same id."""
+        ...
+
+    async def save_pipeline_run(self, run: PipelineRun) -> None:
+        """Overwrite the stored record with the same id."""
+        ...
+
+    async def get_pipeline_run(self, pipeline_run_id: int) -> PipelineRun | None: ...
+
+    async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
+        """Task runs of one pipeline run, in creation order."""
+        ...
+
+    async def list_task_runs(
+        self, *, task_id: str | None = None, status: RunStatus | None = None, limit: int = 50
+    ) -> list[TaskRun]:
+        """Task runs matching the filters, newest first."""
         ...

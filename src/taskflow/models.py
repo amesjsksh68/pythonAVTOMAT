@@ -158,6 +158,44 @@ class TaskDefinition(_Model):
         return self
 
 
+class PipelineRun(_Model):
+    """One run of a pipeline (a root and everything that depends on it).
+
+    ``*_at`` are wall-clock UTC Unix seconds. ``status`` is RUNNING until the last task
+    is terminal, then SUCCESS, FAILED or CANCELLED. It does not go through the task
+    state machine: a pipeline has no PENDING or RETRYING of its own.
+    """
+
+    id: int
+    root_task: str
+    status: RunStatus
+    started_at: float
+    finished_at: float | None = None
+    deadline_at: float | None = None
+
+
+class TaskRun(_Model):
+    """One task within one pipeline run, across all its attempts.
+
+    One record per task rather than per attempt: RETRYING is a status of this record,
+    and ``attempt`` counts the attempts started so far (0 while PENDING). ``started_at``,
+    ``finished_at``, ``duration_sec`` and ``error`` describe the latest attempt.
+    ``duration_sec`` is measured on the monotonic clock, so it is not
+    ``finished_at - started_at`` when the wall clock jumped.
+    """
+
+    id: int
+    pipeline_run_id: int
+    task_id: str
+    status: RunStatus
+    attempt: int = 0
+    scheduled_at: float
+    started_at: float | None = None
+    finished_at: float | None = None
+    duration_sec: float | None = None
+    error: str | None = None
+
+
 def _handlers_from(info: ValidationInfo) -> Mapping[str, HandlerInfo]:
     context = info.context
     if not isinstance(context, Mapping) or HANDLERS_CONTEXT_KEY not in context:
