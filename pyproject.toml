@@ -64,7 +64,7 @@ select = [
 strict = true
 python_version = "3.12"
 mypy_path = "src"
-files = ["src", "tests"]
+files = ["src", "tests", "examples"]
 warn_unreachable = true
 
 [[tool.mypy.overrides]]
