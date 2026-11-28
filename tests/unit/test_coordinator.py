@@ -10,82 +10,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 
-from taskflow.core.coordinator import Coordinator
 from taskflow.core.errors import NotARoot, PipelineAlreadyRunning, TaskNotFound
-from taskflow.core.events import Event, EventBus, PipelineFinished
-from taskflow.core.registry import TaskRegistry
+from taskflow.core.events import PipelineFinished
 from taskflow.models import RunStatus as S
 from taskflow.models import TaskDefinition
-from taskflow.storage.memory import InMemoryRunRepository
+from tests.coordinator_env import NO_RETRY, diamond, make_env, settle
 from tests.factories import define
-from tests.fakes import FakeClock, FakeRunner
-
-NO_RETRY = {"max_attempts": 1}
-
-
-@dataclass
-class Env:
-    registry: TaskRegistry
-    repo: InMemoryRunRepository
-    runner: FakeRunner
-    clock: FakeClock
-    coordinator: Coordinator
-    events: list[Event] = field(default_factory=list)
-
-    async def statuses(self, pipeline_run_id: int) -> dict[str, S]:
-        return {r.task_id: r.status for r in await self.repo.pipeline_task_runs(pipeline_run_id)}
-
-    async def pipeline_status(self, pipeline_run_id: int) -> S:
-        record = await self.repo.get_pipeline_run(pipeline_run_id)
-        assert record is not None
-        return record.status
-
-    def assert_work_conserving(self) -> None:
-        c = self.coordinator
-        assert c.busy <= c.max_concurrent
-        assert not (c.busy < c.max_concurrent and c.ready_count > 0), "free slot next to ready task"
-
-
-def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: int = 1) -> Env:
-    registry = TaskRegistry()
-    for task in tasks:
-        registry.add(task)
-    clock = FakeClock()
-    repo = InMemoryRunRepository()
-    runner = FakeRunner(clock)
-    bus = EventBus()
-    coordinator = Coordinator(
-        registry=registry,
-        repo=repo,
-        runner=runner,
-        bus=bus,
-        clock=clock,
-        max_concurrent=max_concurrent,
-        max_active_runs=max_active_runs,
-    )
-    env = Env(registry, repo, runner, clock, coordinator)
-    bus.subscribe(Event, env.events.append)
-    return env
-
-
-def diamond(**fields: Any) -> list[TaskDefinition]:
-    """ta -> tb, ta -> tc, tb -> td, tc -> td."""
-    return [
-        define("ta", root=True, **fields),
-        define("tb", ["ta"], **fields),
-        define("tc", ["ta"], **fields),
-        define("td", ["tb", "tc"], **fields),
-    ]
-
-
-async def settle() -> None:
-    for _ in range(30):
-        await asyncio.sleep(0)
 
 
 async def test_single_task_pipeline_succeeds() -> None:
@@ -360,14 +293,8 @@ async def test_slot_limit_and_work_conservation_across_runs() -> None:
 
 async def test_ready_tasks_start_in_readiness_order() -> None:
     names = ["zeta", "alpha", "mid"]
-    env = make_env(define("hold", root=True), *(define(n, root=True) for n in names))
-    env.coordinator = Coordinator(
-        registry=env.registry,
-        repo=env.repo,
-        runner=env.runner,
-        bus=EventBus(),
-        clock=env.clock,
-        max_concurrent=1,
+    env = make_env(
+        define("hold", root=True), *(define(n, root=True) for n in names), max_concurrent=1
     )
     await env.coordinator.start_pipeline("hold")
     for name in names:  # become ready in this order while the only slot is taken

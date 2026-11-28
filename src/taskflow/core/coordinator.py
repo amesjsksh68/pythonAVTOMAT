@@ -27,6 +27,11 @@ run's ``asyncio.Lock``, so the steps of two outcomes of the same run never inter
 Different runs share nothing but the queue and the slot counter, which only change
 synchronously.
 
+Retries reuse the Scheduler instead of a mechanism of their own: a retryable failure
+with attempts left becomes RETRYING and schedules the key ``retry:<task_run_id>`` at
+``now + backoff``. When the key is due the task goes back into the ready queue like any
+other ready task. While waiting for its backoff it holds no worker slot.
+
 The coordinator awaits ``runner.execute(job)`` directly instead of reacting to the
 executor's events: the outcome cannot be lost, and the slot is released in a
 ``finally`` even if the attempt is cancelled. Events stay for observers (storage,
@@ -39,16 +44,24 @@ import asyncio
 import heapq
 import itertools
 import logging
+import random
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from taskflow.core.errors import PipelineAlreadyRunning
-from taskflow.core.events import EventBus, PipelineFinished, RunFailed, RunSucceeded
+from taskflow.core.events import (
+    EventBus,
+    PipelineFinished,
+    RunFailed,
+    RunRetryScheduled,
+    RunSucceeded,
+)
 from taskflow.core.executor import Job, Outcome
 from taskflow.core.policies import Priority, fifo
 from taskflow.core.ports import Clock, RunRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
+from taskflow.core.retry import backoff_delay, should_retry
 from taskflow.core.states import transition
 from taskflow.models import PipelineRun, RunStatus, TaskRun
 
@@ -56,6 +69,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_MAX_ACTIVE_RUNS = 1
+RETRY_PREFIX = "retry:"
 
 _WAITING = frozenset({RunStatus.PENDING, RunStatus.RETRYING})
 """Statuses of a task run that may sit in the ready queue."""
@@ -65,6 +79,15 @@ class JobRunner(Protocol):
     """Runs one attempt and returns its outcome. ``Executor`` is the real one."""
 
     async def execute(self, job: Job) -> Outcome: ...
+
+
+class Timer(Protocol):
+    """Where retries (and schedule ticks) are booked. ``Scheduler`` is the real one;
+    it calls back ``Coordinator.on_due(key)`` when a key is due."""
+
+    def schedule(self, key: str, run_at: float) -> None: ...
+
+    def cancel(self, key: str) -> bool: ...
 
 
 @dataclass(order=True, slots=True)
@@ -150,8 +173,10 @@ class Coordinator:
         registry: TaskRegistry,
         repo: RunRepository,
         runner: JobRunner,
+        timer: Timer,
         bus: EventBus,
         clock: Clock,
+        rng: random.Random,
         priority: Priority = fifo,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_active_runs: int = DEFAULT_MAX_ACTIVE_RUNS,
@@ -161,14 +186,18 @@ class Coordinator:
         self._registry = registry
         self._repo = repo
         self._runner = runner
+        self._timer = timer
         self._bus = bus
         self._clock = clock
+        self._rng = rng
         self._max_concurrent = max_concurrent
         self._max_active_runs = max_active_runs
         self._ready = ReadyQueue(priority)
         self._busy = 0
         self._pipelines: dict[int, PipelineState] = {}
         self._active_by_root: Counter[str] = Counter()
+        self._retries: dict[str, tuple[int, str]] = {}
+        """Booked retry key -> (pipeline_run_id, task_id)."""
         # The loop holds tasks weakly; keep attempts alive until they finish.
         self._attempts: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -222,6 +251,13 @@ class Coordinator:
         logger.info("pipeline started", extra={"run_id": record.id, "task_id": root})
         self._enqueue(state, root)
         return record
+
+    async def on_due(self, key: str) -> None:
+        """Scheduler callback: a booked key is due."""
+        if key.startswith(RETRY_PREFIX):
+            self._on_retry_due(key)
+        else:
+            logger.warning("unexpected scheduler key %r", key)
 
     async def aclose(self) -> None:
         """Stop dispatching and cancel running attempts (service shutdown)."""
@@ -334,6 +370,13 @@ class Coordinator:
                 self._enqueue(state, child)
 
     async def _on_failure(self, state: PipelineState, outcome: RunFailed) -> None:
+        policy = state.spec.tasks[outcome.task_id].retry
+        attempt = state.runs[outcome.task_id].attempt
+        if should_retry(policy, attempt, retryable=outcome.retryable):
+            # attempt is 1-based and counts the one that just failed; backoff_delay
+            # takes the 0-based number of the retry: the first retry is number 0.
+            await self._book_retry(state, outcome, backoff_delay(policy, attempt - 1, self._rng))
+            return
         run = self._finish(
             state,
             outcome.task_id,
@@ -344,6 +387,38 @@ class Coordinator:
         state.failed = True
         await self._repo.save_task_run(run)
         await self._skip_descendants(state, outcome.task_id)
+
+    async def _book_retry(self, state: PipelineState, outcome: RunFailed, delay: float) -> None:
+        run = self._finish(
+            state,
+            outcome.task_id,
+            RunStatus.RETRYING,
+            duration=outcome.duration,
+            error=outcome.error,
+        )
+        key = f"{RETRY_PREFIX}{run.id}"
+        self._retries[key] = (state.run_id, run.task_id)
+        # Monotonic for the timer, wall for the event: the event is persisted/shown.
+        self._timer.schedule(key, self._clock.now() + delay)
+        await self._repo.save_task_run(run)
+        await self._bus.publish(
+            RunRetryScheduled(
+                run_id=run.id,
+                pipeline_run_id=state.run_id,
+                task_id=run.task_id,
+                attempt=run.attempt + 1,
+                retry_at=self._clock.wall() + delay,
+            )
+        )
+
+    def _on_retry_due(self, key: str) -> None:
+        target = self._retries.pop(key, None)
+        if target is None:
+            return  # cancelled meanwhile
+        pipeline_run_id, task_id = target
+        state = self._pipelines.get(pipeline_run_id)
+        if state is not None and self._is_waiting(state, task_id):
+            self._enqueue(state, task_id)
 
     def _finish(
         self,
