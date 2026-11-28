@@ -19,6 +19,13 @@
   .SUCCESS { background: #d3f9d8; } .FAILED { background: #ffe3e3; } .RUNNING { background: #d0ebff; }
   .RETRYING { background: #fff3bf; } .CANCELLED, .SKIPPED { background: #f8f9fa; color: var(--muted); }
   #graph { overflow-x: auto; min-height: 80px; }
+  #forecast { font-size: 13px; padding: 10px 14px; background: #f8f9fa; border-radius: 6px; display: none; }
+  #forecast h2 { margin: 0 0 8px; font-size: 13px; font-weight: 700; }
+  #forecast dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; align-items: baseline; }
+  #forecast dt { color: var(--muted); white-space: nowrap; }
+  #forecast dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .cp-path { font-family: monospace; word-break: break-all; }
+  .conf-low { color: #e67700; } .conf-moderate { color: #2f9e44; } .conf-high { color: #1c7ed6; }
   table { border-collapse: collapse; width: 100%; }
   th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 600; color: var(--muted); font-size: 12px; }
@@ -38,6 +45,7 @@
 </header>
 <main>
   <section class="summary" id="summary"><span class="empty">Нет прогонов.</span></section>
+  <section id="forecast"></section>
   <section id="graph"></section>
   <section>
     <table>
@@ -125,8 +133,38 @@
     }
   }
 
-  async function renderGraph(runId) {
-    const text = await (await fetch(`/dag?format=mermaid&run_id=${runId}`)).text();
+  function renderForecast(forecast, deadline) {
+    const el = document.getElementById("forecast");
+    if (!forecast) { el.style.display = "none"; return; }
+    el.style.display = "";
+    const dur = (secs) => secs == null ? "—" : `${secs.toFixed(0)} с`;
+    const cp = forecast.critical_path ?? [];
+    const cpText = cp.map((id, i) => (i === 0 ? id : ` ==> ${id}`)).join("");
+    const lateBy = forecast.late_by_sec;
+    const confClass = `conf-${forecast.confidence}`;
+    el.innerHTML = `
+      <h2>Прогноз завершения${forecast.preliminary ? " <em>(предварительный, мало данных)</em>" : ""}</h2>
+      <dl>
+        <dt>Прогноз (симуляция)</dt><dd>${when(forecast.finish_at)}</dd>
+        <dt>Нижняя граница (CPM)</dt><dd>${when(forecast.cpm_finish_at)}</dd>
+        ${deadline ? `<dt>Дедлайн</dt><dd>${when(deadline)}</dd>` : ""}
+        ${lateBy != null ? `<dt>Опоздание</dt><dd>${lateBy > 0 ? `<b style="color:#e03131">+${dur(lateBy)}</b>` : "в срок"}</dd>` : ""}
+        <dt>Критический путь</dt><dd class="cp-path">${cpText || "—"}</dd>
+        <dt>Узкое место</dt><dd>${forecast.bottleneck || "—"}</dd>
+        <dt>Уверенность</dt><dd class="${confClass}">${forecast.confidence ?? "—"}</dd>
+      </dl>`;
+  }
+
+  async function renderGraph(runId, criticalPath) {
+    let text = await (await fetch(`/dag?format=mermaid&run_id=${runId}`)).text();
+    // Highlight edges on the critical path with thick arrows (==>).
+    if (criticalPath && criticalPath.length > 1) {
+      for (let i = 0; i < criticalPath.length - 1; i++) {
+        const from = `n_${criticalPath[i]}`;
+        const to = `n_${criticalPath[i + 1]}`;
+        text = text.replaceAll(`${from} --> ${to}`, `${from} ==> ${to}`);
+      }
+    }
     if (text === lastGraph) return;  // re-render only on change: no flicker every refresh
     lastGraph = text;
     const { svg } = await mermaid.render("dag-svg", text);
@@ -139,8 +177,9 @@
       if (runId !== null) {
         const run = await getJson(`/pipelines/${runId}`);
         renderSummary(run);
+        renderForecast(run.forecast, run.deadline_at);
         renderTasks(run.tasks);
-        await renderGraph(runId);
+        await renderGraph(runId, run.forecast?.critical_path);
       }
       document.getElementById("updated").textContent = `обновлено ${new Date().toLocaleTimeString()}`;
     } catch (error) {

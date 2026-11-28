@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from taskflow.core import errors
 from taskflow.core.coordinator import Coordinator
+from taskflow.core.forecast.forecaster import Forecaster
 from taskflow.core.ports import RunRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
@@ -57,6 +58,7 @@ class Core:
     coordinator: Coordinator
     scheduler: Scheduler
     repo: RunRepository
+    forecaster: Forecaster
     validation_context: Mapping[str, object]
     """Context for ``TaskDefinition.model_validate`` (the handler registry)."""
     resources: tuple[Lifecycle, ...] = ()
@@ -109,6 +111,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         for resource in core.resources:
             await resource.start()
             stack.push_async_callback(resource.stop)
+        await core.forecaster.warm_up()
         await core.coordinator.recover()
         loop_task = asyncio.create_task(core.scheduler.run(), name="scheduler")
         loop_task.add_done_callback(_log_loop_exit)

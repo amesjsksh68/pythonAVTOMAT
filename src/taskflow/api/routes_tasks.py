@@ -26,17 +26,17 @@ Payload = Annotated[dict[str, Any], Body()]
 async def create_task(payload: Payload, core: CoreDep) -> dict[str, Any]:
     task = TaskDefinition.model_validate(payload, context=core.validation_context)
     await core.coordinator.add_task(task)
-    return task_view(task, core.coordinator)
+    return task_view(task, core.coordinator, core.forecaster)
 
 
 @router.get("")
 async def list_tasks(core: CoreDep) -> list[dict[str, Any]]:
-    return [task_view(task, core.coordinator) for task in core.registry.all()]
+    return [task_view(task, core.coordinator, core.forecaster) for task in core.registry.all()]
 
 
 @router.get("/{task_id}")
 async def get_task(task_id: str, core: CoreDep) -> dict[str, Any]:
-    return task_view(core.registry.get(task_id), core.coordinator)
+    return task_view(core.registry.get(task_id), core.coordinator, core.forecaster)
 
 
 @router.patch("/{task_id}")
@@ -49,7 +49,7 @@ async def update_task(task_id: str, payload: Payload, core: CoreDep) -> dict[str
     merged = {**core.registry.get(task_id).model_dump(), **payload}
     task = TaskDefinition.model_validate(merged, context=core.validation_context)
     await core.coordinator.replace_task(task)
-    return task_view(task, core.coordinator)
+    return task_view(task, core.coordinator, core.forecaster)
 
 
 @router.delete("/{task_id}", status_code=204)

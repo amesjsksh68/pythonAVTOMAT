@@ -33,7 +33,10 @@ def test_tasks_and_history_survive_a_restart(db_path: Path) -> None:
     # Interval roots continue on the grid of their last run (here, the manual trigger).
     next_tick = iso(tasks[0]["next_tick_at"]) - iso(before["started_at"])
     assert next_tick.total_seconds() == 3600
-    assert after == before
+    # Forecast is in-memory only; a restarted service has no state for a finished run.
+    assert {k: v for k, v in after.items() if k != "forecast"} == {
+        k: v for k, v in before.items() if k != "forecast"
+    }
     assert [r["status"] for r in runs] == ["SUCCESS"]
     assert again == run_id + 1  # ids continue from the database
 

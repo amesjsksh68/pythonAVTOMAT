@@ -1,0 +1,93 @@
+"""Discrete-event simulation of a DAG with a worker limit (PLAN.md 5.9.4).
+
+Time jumps from event to event (task completions), not tick by tick, so the
+loop runs in O((V + E) log V) regardless of wall-clock durations.
+
+Work-conserving invariant: at every step, either all workers are busy or
+the ready queue is empty.  The inner ``while ready and busy < workers`` loop
+maintains this: it fills every free slot before the next completion event is
+popped.
+
+The same ``priority`` function used by the real dispatcher must be passed here
+(PLAN.md 3.2.6).  Using a different ordering predicts a system that does not
+exist.
+"""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class SimulationResult:
+    finish_at: float
+    finish_times: dict[str, float] = field(default_factory=dict)
+
+
+def simulate(
+    children: Mapping[str, Collection[str]],
+    parents: Mapping[str, Collection[str]],
+    workers: int,
+    *,
+    finished_at: Mapping[str, float],
+    running_until: Mapping[str, float],
+    duration: Callable[[str], float],
+    priority: Callable[[str, int], float],
+    now: float,
+) -> SimulationResult:
+    """Simulate the remaining pipeline execution with ``workers`` worker slots.
+
+    ``finished_at``: tasks that are already done, with their wall-time finish.
+    ``running_until``: tasks currently running, with their estimated finish time.
+    ``duration``: callable returning the estimated duration for a pending task.
+    ``priority``: same function as the real dispatcher (PLAN.md 3.2.6).
+    ``now``: current wall time (the simulation starts here).
+
+    The result's ``finish_at`` is always >= the critical-path lower bound
+    (the simulator respects the worker limit; CPM ignores it).
+    """
+    event_seq = itertools.count()
+    ready_seq = itertools.count()
+
+    finish: dict[str, float] = dict(finished_at)
+    events: list[tuple[float, int, str]] = []
+
+    for v, until in running_until.items():
+        heapq.heappush(events, (until, next(event_seq), v))
+
+    pending = {v for v in children if v not in finish and v not in running_until}
+    left: dict[str, int] = {v: sum(1 for p in parents[v] if p not in finish) for v in pending}
+
+    # Initially ready: pending tasks whose all parents have finished.
+    ready: list[tuple[float, str]] = []
+    for v in sorted(left):  # sorted for determinism
+        if left[v] == 0:
+            heapq.heappush(ready, (priority(v, next(ready_seq)), v))
+
+    busy = len(running_until)
+    t = now
+
+    while ready or events:
+        # Fill all free slots before advancing the clock.
+        while ready and busy < workers:
+            _, v = heapq.heappop(ready)
+            heapq.heappush(events, (t + duration(v), next(event_seq), v))
+            busy += 1
+
+        if not events:
+            break
+
+        t, _, v = heapq.heappop(events)
+        busy -= 1
+        finish[v] = t
+
+        for c in sorted(children[v]):  # sorted for determinism
+            if c in left:
+                left[c] -= 1
+                if left[c] == 0:
+                    heapq.heappush(ready, (priority(c, next(ready_seq)), c))
+
+    return SimulationResult(finish_at=t, finish_times=finish)
