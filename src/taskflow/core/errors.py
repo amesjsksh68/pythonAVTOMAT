@@ -52,6 +52,78 @@ class CycleError(TaskflowError):
         return {"path": self.path}
 
 
+class TaskNotFound(TaskflowError):
+    code = "task_not_found"
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"task {task_id!r} not found")
+        self.task_id = task_id
+
+
+class TaskAlreadyExists(TaskflowError):
+    code = "task_exists"
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"task {task_id!r} already exists")
+        self.task_id = task_id
+
+
+class UnknownDependency(TaskflowError):
+    """``depends_on`` names a task that is not registered."""
+
+    code = "unknown_dependency"
+
+    def __init__(self, task_id: str, missing: list[str]) -> None:
+        super().__init__(f"task {task_id!r} depends on unknown task(s): {', '.join(missing)}")
+        self.task_id = task_id
+        self.missing = missing
+
+    def details(self) -> dict[str, object]:
+        return {"task_id": self.task_id, "missing": self.missing}
+
+
+class PipelineRuleViolation(TaskflowError):
+    """The graph breaks the pipeline rule: every task belongs to exactly one root."""
+
+    code = "pipeline_rule"
+
+    def __init__(self, task_id: str, reason: str) -> None:
+        super().__init__(f"task {task_id!r}: {reason}")
+        self.task_id = task_id
+        self.reason = reason
+
+    def details(self) -> dict[str, object]:
+        return {"task_id": self.task_id}
+
+
+class TaskHasDependents(TaskflowError):
+    """Deleting the task would leave ``dependents`` pointing at nothing."""
+
+    code = "has_dependents"
+
+    def __init__(self, task_id: str, dependents: list[str]) -> None:
+        super().__init__(f"task {task_id!r} is required by: {', '.join(dependents)}")
+        self.task_id = task_id
+        self.dependents = dependents
+
+    def details(self) -> dict[str, object]:
+        return {"dependents": self.dependents}
+
+
+class NotARoot(TaskflowError):
+    """A pipeline can only be started from its root (the task with a schedule)."""
+
+    code = "not_root"
+
+    def __init__(self, task_id: str, root: str) -> None:
+        super().__init__(f"task {task_id!r} is not a pipeline root; its root is {root!r}")
+        self.task_id = task_id
+        self.root = root
+
+    def details(self) -> dict[str, object]:
+        return {"root": self.root}
+
+
 class HandlerError(Exception):
     """Base class for failures a handler classifies itself."""
 
