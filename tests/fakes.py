@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from taskflow.core.events import RunFailed, RunSucceeded
+from taskflow.core.executor import Job, Outcome
+
 # How many times ``advance`` yields to the event loop after waking sleepers. A woken
 # sleeper needs a few hops (future -> asyncio.wait -> sleep_until -> caller -> the task
 # it spawns) before the effects are visible; 20 is comfortably above that chain.
@@ -91,3 +94,90 @@ class FakeClock:
     async def _settle() -> None:
         for _ in range(SETTLE_ROUNDS):
             await asyncio.sleep(0)
+
+
+class FakeRunner:
+    """``JobRunner`` whose attempts finish only when the test says so.
+
+    Lets coordinator tests decide the exact order in which tasks succeed or fail,
+    without real handlers or timing. One attempt per ``(pipeline_run_id, task_id)``
+    can be in flight at a time, which is also what the coordinator guarantees.
+    """
+
+    def __init__(self, clock: FakeClock | None = None) -> None:
+        self.clock = clock or FakeClock()
+        self.started: list[Job] = []
+        self.peak = 0
+        self._waiting: dict[tuple[int, str], tuple[Job, float, asyncio.Future[Outcome]]] = {}
+
+    @property
+    def running(self) -> list[tuple[int, str]]:
+        """``(pipeline_run_id, task_id)`` of attempts in flight, sorted."""
+        return sorted(self._waiting)
+
+    def started_tasks(self, pipeline_run_id: int | None = None) -> list[str]:
+        return [
+            job.task_id
+            for job in self.started
+            if pipeline_run_id is None or job.pipeline_run_id == pipeline_run_id
+        ]
+
+    async def execute(self, job: Job) -> Outcome:
+        key = (job.pipeline_run_id, job.task_id)
+        assert key not in self._waiting, f"{key} started twice at once"
+        future: asyncio.Future[Outcome] = asyncio.get_running_loop().create_future()
+        self._waiting[key] = (job, self.clock.wall(), future)
+        self.started.append(job)
+        self.peak = max(self.peak, len(self._waiting))
+        try:
+            return await future
+        finally:
+            self._waiting.pop(key, None)
+
+    def succeed(self, task_id: str, pipeline_run_id: int | None = None) -> Job:
+        job, started_at, future = self._take(task_id, pipeline_run_id)
+        future.set_result(
+            RunSucceeded(
+                **_ids(job), started_at=started_at, finished_at=self.clock.wall(), duration=1.0
+            )
+        )
+        return job
+
+    def fail(
+        self,
+        task_id: str,
+        pipeline_run_id: int | None = None,
+        *,
+        retryable: bool = True,
+        error: str = "TransientError: boom",
+    ) -> Job:
+        job, started_at, future = self._take(task_id, pipeline_run_id)
+        future.set_result(
+            RunFailed(
+                **_ids(job),
+                started_at=started_at,
+                finished_at=self.clock.wall(),
+                duration=1.0,
+                error=error,
+                retryable=retryable,
+            )
+        )
+        return job
+
+    def _take(
+        self, task_id: str, pipeline_run_id: int | None
+    ) -> tuple[Job, float, asyncio.Future[Outcome]]:
+        keys = [
+            key for key in self._waiting if key[1] == task_id and pipeline_run_id in (None, key[0])
+        ]
+        assert len(keys) == 1, f"expected one running {task_id!r}, found {keys}"
+        return self._waiting[keys[0]]
+
+
+def _ids(job: Job) -> dict[str, Any]:
+    return {
+        "run_id": job.run_id,
+        "pipeline_run_id": job.pipeline_run_id,
+        "task_id": job.task_id,
+        "attempt": job.attempt,
+    }
