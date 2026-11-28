@@ -17,6 +17,28 @@ async def test_advance_moves_time() -> None:
     assert clock.now() == 2.5
 
 
+async def test_wall_moves_with_now() -> None:
+    clock = FakeClock(t=10.0, wall_offset=1_000.0)
+    assert clock.wall() == 1_010.0
+
+    await clock.advance(5.0)
+
+    assert (clock.now(), clock.wall()) == (15.0, 1_015.0)
+
+
+def test_default_wall_offset_separates_the_scales() -> None:
+    clock = FakeClock()
+    assert clock.wall() - clock.now() == 1_800_000_000.0
+
+
+def test_shift_wall_moves_only_the_wall_clock() -> None:
+    clock = FakeClock(t=10.0, wall_offset=1_000.0)
+
+    clock.shift_wall(-3_600.0)
+
+    assert (clock.now(), clock.wall()) == (10.0, 1_010.0 - 3_600.0)
+
+
 async def test_advance_rejects_negative_delta() -> None:
     with pytest.raises(ValueError, match="backwards"):
         await FakeClock().advance(-1)

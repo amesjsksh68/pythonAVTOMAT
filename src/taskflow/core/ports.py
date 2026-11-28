@@ -15,18 +15,25 @@ from typing import Protocol
 
 
 class Clock(Protocol):
-    """Source of time for the core.
+    """Source of time for the core. Two scales, never mixed:
 
-    Time is a plain ``float`` of seconds on a *monotonic* scale: values are only
-    meaningful relative to each other, never as wall-clock dates.
+    - ``now()`` — *monotonic* seconds: for sleeping, timeouts and measuring durations
+      inside the process. Values are meaningful only relative to each other and do
+      not survive a restart, so they are never stored or shown.
+    - ``wall()`` — UTC Unix seconds: for everything that is persisted, returned by
+      the API or has to survive a restart (``started_at``, ``finished_at``, cron).
     """
 
     def now(self) -> float:
-        """Current time in seconds."""
+        """Monotonic time in seconds: sleep, timeouts, durations."""
+        ...
+
+    def wall(self) -> float:
+        """Wall-clock UTC time in Unix seconds: storage, API, recovery."""
         ...
 
     async def sleep_until(self, t: float, wakeup: asyncio.Event) -> bool:
-        """Sleep until time ``t`` or until ``wakeup`` is set, whichever comes first.
+        """Sleep until monotonic time ``t`` or until ``wakeup`` is set, whichever comes first.
 
         Returns ``True`` if woken early by ``wakeup``, ``False`` if ``t`` was reached.
         If ``wakeup`` is already set, returns ``True`` immediately: callers rely on

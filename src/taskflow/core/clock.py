@@ -7,16 +7,22 @@ import time
 
 
 class RealClock:
-    """Clock backed by ``time.monotonic()``.
+    """Clock backed by ``time.monotonic()`` and ``time.time()``.
 
-    Monotonic rather than ``time.time()``: the wall clock can jump backwards (NTP sync,
-    manual change, DST bugs), and a scheduler sleeping on it would then fire late or
-    twice. Wall-clock moments (cron) are converted at the boundary as
-    "now on the wall -> target on the wall" deltas added to ``now()``.
+    Sleeping and measuring use the monotonic scale: the wall clock can jump backwards
+    (NTP sync, manual change), and a scheduler sleeping on it would then fire late or
+    twice, a duration measured on it could even come out negative. But monotonic
+    values mean nothing after a restart, so whatever is stored uses ``wall()``.
+
+    A wall-clock moment (a cron tick) becomes a monotonic deadline at the boundary:
+    ``clock.now() + (target_wall - clock.wall())``.
     """
 
     def now(self) -> float:
         return time.monotonic()
+
+    def wall(self) -> float:
+        return time.time()
 
     async def sleep_until(self, t: float, wakeup: asyncio.Event) -> bool:
         # Checked before computing the delay so a wake-up that already happened wins
