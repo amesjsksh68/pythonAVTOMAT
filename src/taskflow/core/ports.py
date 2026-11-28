@@ -4,15 +4,16 @@ The core depends on these Protocols, never on concrete adapters; implementations
 wired in ``main.py`` (dependency inversion). Structural typing means adapters do not
 inherit from anything — a test fake only has to have the right methods.
 
-``Notifier`` joins this module in stage 4.
+``Notifier`` joins this module together with the notifiers.
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Protocol
 
-from taskflow.models import PipelineRun, RunStatus, TaskRun
+from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
 
 class Clock(Protocol):
@@ -77,6 +78,14 @@ class RunRepository(Protocol):
 
     async def get_pipeline_run(self, pipeline_run_id: int) -> PipelineRun | None: ...
 
+    async def unfinished_pipeline_runs(self) -> list[PipelineRun]:
+        """Pipeline runs still RUNNING (the process stopped mid-run), oldest first."""
+        ...
+
+    async def last_pipeline_started_at(self, root_task: str) -> float | None:
+        """When the latest run of ``root_task`` started; ``None`` if it never ran."""
+        ...
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         """Task runs of one pipeline run, in creation order."""
         ...
@@ -85,4 +94,33 @@ class RunRepository(Protocol):
         self, *, task_id: str | None = None, status: RunStatus | None = None, limit: int = 50
     ) -> list[TaskRun]:
         """Task runs matching the filters, newest first."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class StoredTask:
+    """A persisted definition and when it was first registered (wall seconds)."""
+
+    definition: TaskDefinition
+    created_at: float
+
+
+class TaskRepository(Protocol):
+    """Persistence of task definitions, so the registry can be rebuilt after a restart.
+
+    The registry stays the authority on what is valid; the repository stores only what
+    the registry has already accepted.
+    """
+
+    async def list_tasks(self) -> list[StoredTask]:
+        """Every stored definition, sorted by id."""
+        ...
+
+    async def save_task(self, task: TaskDefinition, *, created_at: float) -> None:
+        """Insert or replace by id. ``created_at`` is used only when inserting: a
+        replaced definition keeps the moment it was first registered."""
+        ...
+
+    async def delete_task(self, task_id: str) -> None:
+        """Delete by id; deleting a missing id is a no-op. Run history is kept."""
         ...

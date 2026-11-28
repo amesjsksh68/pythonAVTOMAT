@@ -1,14 +1,34 @@
-"""In-memory ``RunRepository``: for core tests and for running without a database.
+"""In-memory repositories: for core tests and for running without a database.
 
-Same interface and semantics as the SQLite repository (stage 4), so the core cannot
-tell them apart. Nothing survives a restart.
+Same interface and semantics as ``SqliteStorage``, so the core cannot tell them apart
+(the contract tests run against both). Nothing survives a restart.
 """
 
 from __future__ import annotations
 
 import itertools
 
-from taskflow.models import PipelineRun, RunStatus, TaskRun
+from taskflow.core.ports import StoredTask
+from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
+
+
+class InMemoryTaskRepository:
+    """Definitions keyed by id."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, StoredTask] = {}
+
+    async def list_tasks(self) -> list[StoredTask]:
+        return [self._tasks[task_id] for task_id in sorted(self._tasks)]
+
+    async def save_task(self, task: TaskDefinition, *, created_at: float) -> None:
+        existing = self._tasks.get(task.id)
+        if existing is not None:
+            created_at = existing.created_at
+        self._tasks[task.id] = StoredTask(task, created_at)
+
+    async def delete_task(self, task_id: str) -> None:
+        self._tasks.pop(task_id, None)
 
 
 class InMemoryRunRepository:
@@ -58,6 +78,13 @@ class InMemoryRunRepository:
 
     async def get_pipeline_run(self, pipeline_run_id: int) -> PipelineRun | None:
         return self._pipelines.get(pipeline_run_id)
+
+    async def unfinished_pipeline_runs(self) -> list[PipelineRun]:
+        return [p for p in self._pipelines.values() if p.status is RunStatus.RUNNING]
+
+    async def last_pipeline_started_at(self, root_task: str) -> float | None:
+        starts = [p.started_at for p in self._pipelines.values() if p.root_task == root_task]
+        return max(starts, default=None)
 
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         return [r for r in self._task_runs.values() if r.pipeline_run_id == pipeline_run_id]

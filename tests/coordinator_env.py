@@ -11,10 +11,11 @@ from typing import Any
 
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import Event, EventBus
+from taskflow.core.ports import RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.models import RunStatus, TaskDefinition
-from taskflow.storage.memory import InMemoryRunRepository
+from taskflow.storage.memory import InMemoryRunRepository, InMemoryTaskRepository
 from tests.factories import define
 from tests.fakes import FakeClock, FakeRunner
 
@@ -25,7 +26,8 @@ SEED = 42
 @dataclass
 class Env:
     registry: TaskRegistry
-    repo: InMemoryRunRepository
+    repo: RunRepository
+    tasks: TaskRepository
     runner: FakeRunner
     clock: FakeClock
     scheduler: Scheduler
@@ -57,12 +59,22 @@ class Env:
                 await loop
 
 
-def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: int = 1) -> Env:
+def make_env(
+    *tasks: TaskDefinition,
+    max_concurrent: int = 4,
+    max_active_runs: int = 1,
+    repo: RunRepository | None = None,
+    tasks_repo: TaskRepository | None = None,
+    clock: FakeClock | None = None,
+) -> Env:
+    """A coordinator on fakes. ``tasks`` go straight into the registry (not stored);
+    pass ``repo`` / ``tasks_repo`` / ``clock`` to share them between two "processes"."""
     registry = TaskRegistry()
     for task in tasks:
         registry.add(task)
-    clock = FakeClock()
-    repo = InMemoryRunRepository()
+    clock = clock or FakeClock()
+    repo = repo or InMemoryRunRepository()
+    tasks_repo = tasks_repo or InMemoryTaskRepository()
     runner = FakeRunner(clock)
     bus = EventBus()
     coordinator: Coordinator
@@ -74,6 +86,7 @@ def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: i
     coordinator = Coordinator(
         registry=registry,
         repo=repo,
+        tasks=tasks_repo,
         runner=runner,
         timer=scheduler,
         bus=bus,
@@ -82,7 +95,7 @@ def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: i
         max_concurrent=max_concurrent,
         max_active_runs=max_active_runs,
     )
-    env = Env(registry, repo, runner, clock, scheduler, coordinator)
+    env = Env(registry, repo, tasks_repo, runner, clock, scheduler, coordinator)
     bus.subscribe(Event, env.events.append)
     return env
 

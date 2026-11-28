@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from taskflow.core.ticks import deadline_after, next_tick
+from taskflow.core.ticks import deadline_after, missed_ticks, next_tick
 from taskflow.models import Schedule
 
 
@@ -85,3 +85,44 @@ def test_deadline_across_a_dst_switch() -> None:
     start = ts("2027-03-27T23:00:00+01:00")
 
     assert deadline_after("09:30", "Europe/Berlin", start) == ts("2027-03-28T09:30:00+02:00")
+
+
+def test_once_fires_when_its_last_fire_was_before_the_moment() -> None:
+    once = Schedule(kind="once", value="2027-01-15T09:00:00+00:00")
+    moment = ts("2027-01-15T09:00:00+00:00")
+
+    # A manual trigger earlier does not count as the once tick having fired.
+    assert next_tick(once, after=moment - 10, previous=moment - 3600) == moment
+
+
+def test_missed_interval_ticks_are_on_the_grid_of_the_last_fire() -> None:
+    assert missed_ticks(interval(10), since=100.0, until=135.0, limit=10) == [110.0, 120.0, 130.0]
+    assert missed_ticks(interval(10), since=100.0, until=109.0, limit=10) == []
+
+
+def test_only_the_latest_missed_ticks_are_kept() -> None:
+    assert missed_ticks(interval(10), since=0.0, until=1000.0, limit=3) == [980.0, 990.0, 1000.0]
+
+
+def test_missed_cron_ticks() -> None:
+    hourly = Schedule(kind="cron", value="0 * * * *")
+    since, until = ts("2027-01-15T08:00:00+00:00"), ts("2027-01-15T11:30:00+00:00")
+
+    assert missed_ticks(hourly, since=since, until=until, limit=10) == [
+        ts("2027-01-15T09:00:00+00:00"),
+        ts("2027-01-15T10:00:00+00:00"),
+        ts("2027-01-15T11:00:00+00:00"),
+    ]
+    assert missed_ticks(hourly, since=since, until=until, limit=2) == [
+        ts("2027-01-15T10:00:00+00:00"),
+        ts("2027-01-15T11:00:00+00:00"),
+    ]
+
+
+def test_missed_once_tick_only_if_inside_the_window() -> None:
+    once = Schedule(kind="once", value="2027-01-15T09:00:00+00:00")
+    moment = ts("2027-01-15T09:00:00+00:00")
+
+    assert missed_ticks(once, since=moment - 60, until=moment + 60, limit=10) == [moment]
+    assert missed_ticks(once, since=moment, until=moment + 60, limit=10) == []  # fired
+    assert missed_ticks(once, since=moment - 60, until=moment - 1, limit=10) == []  # ahead

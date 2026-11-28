@@ -293,3 +293,14 @@ async def test_early_clock_wakeup_does_not_fire_early() -> None:
     loop_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await loop_task
+
+
+async def test_schedule_many_wakes_the_loop(h: Harness) -> None:
+    await h.start()
+    h.scheduler.schedule_many([("b", 2.0), ("a", 1.0)])
+
+    await h.clock.advance(1)
+    assert h.fired == [("a", 1.0)]
+    await h.clock.advance(1)
+
+    assert h.fired == [("a", 1.0), ("b", 2.0)]

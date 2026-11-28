@@ -1,5 +1,9 @@
 """Heap mechanics, driven synchronously through ``pop_due`` (no event loop needed)."""
 
+import heapq
+
+import pytest
+
 from taskflow.core.scheduler import DEFAULT_COMPACT_MIN_GARBAGE, Entry, Scheduler
 from tests.fakes import FakeClock
 
@@ -167,3 +171,44 @@ def test_repeated_rescheduling_keeps_heap_bounded() -> None:
     # without compaction this would be 10 000 entries, one live
     assert scheduler.heap_size <= 2 * DEFAULT_COMPACT_MIN_GARBAGE + 2
     assert drain(scheduler, now=1e9) == ["hot"]
+
+
+def test_schedule_many_orders_like_individual_schedules() -> None:
+    scheduler = make_scheduler()
+    scheduler.schedule("old", 5.0)
+    scheduler.schedule("moved", 0.5)
+
+    scheduler.schedule_many([("c", 3.0), ("moved", 4.0), ("a", 1.0), ("b", 2.0), ("a2", 1.0)])
+
+    assert drain(scheduler, now=10.0) == ["a", "a2", "b", "c", "moved", "old"]
+    assert scheduler.heap_size == 0  # the replaced "moved" was dropped on surfacing
+
+
+def test_schedule_many_keeps_fifo_among_equal_times() -> None:
+    scheduler = make_scheduler()
+
+    scheduler.schedule_many((key, 1.0) for key in FIFO_KEYS)
+
+    assert drain(scheduler, now=1.0) == FIFO_KEYS
+
+
+def test_schedule_many_uses_one_heapify(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    calls = {"heapify": 0, "heappush": 0}
+    real_heapify, real_push = heapq.heapify, heapq.heappush
+
+    def counting_heapify(heap: list[Entry]) -> None:
+        calls["heapify"] += 1
+        real_heapify(heap)
+
+    def counting_push(heap: list[Entry], item: Entry) -> None:
+        calls["heappush"] += 1
+        real_push(heap, item)
+
+    monkeypatch.setattr(heapq, "heapify", counting_heapify)
+    monkeypatch.setattr(heapq, "heappush", counting_push)
+
+    scheduler.schedule_many((f"k{i}", float(i % 7)) for i in range(100))
+
+    assert calls == {"heapify": 1, "heappush": 0}
+    assert len(scheduler) == 100

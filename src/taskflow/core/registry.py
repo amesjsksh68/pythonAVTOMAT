@@ -20,7 +20,7 @@ Validation order, from the most to the least specific message:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from taskflow.core.dag import Dag, find_cycle
@@ -48,6 +48,15 @@ class PipelineSpec:
     root: str
     tasks: Mapping[str, TaskDefinition]
     dag: Dag
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrySnapshot:
+    """The whole state of a registry at one moment; see ``TaskRegistry.snapshot``."""
+
+    tasks: Mapping[str, TaskDefinition]
+    dag: Dag
+    root_of: Mapping[str, str]
 
 
 class TaskRegistry:
@@ -87,6 +96,17 @@ class TaskRegistry:
         self.get(task_id)
         return self._root_of[task_id]
 
+    def snapshot(self) -> RegistrySnapshot:
+        """The current state, O(1): changes replace the dicts instead of mutating them,
+        so holding the references is a complete, immutable copy."""
+        return RegistrySnapshot(self._tasks, self._dag, self._root_of)
+
+    def restore(self, snapshot: RegistrySnapshot) -> None:
+        """Go back to ``snapshot`` (undo a change that could not be persisted)."""
+        self._tasks = dict(snapshot.tasks)
+        self._dag = snapshot.dag
+        self._root_of = dict(snapshot.root_of)
+
     def pipeline(self, root: str) -> PipelineSpec:
         """Snapshot of the pipeline started by ``root``.
 
@@ -114,6 +134,14 @@ class TaskRegistry:
         """Replace the definition with the same id; ``TaskNotFound`` if there is none."""
         self.get(task.id)
         self._commit({**self._tasks, task.id: task})
+
+    def load(self, tasks: Iterable[TaskDefinition]) -> None:
+        """Replace everything with ``tasks`` (startup), validated as one change.
+
+        One commit rather than ``add`` per task: stored definitions come in id order,
+        and adding a task before its dependencies would be refused.
+        """
+        self._commit({task.id: task for task in tasks})
 
     def remove(self, task_id: str) -> None:
         """Delete a task nobody depends on; ``TaskHasDependents`` otherwise."""

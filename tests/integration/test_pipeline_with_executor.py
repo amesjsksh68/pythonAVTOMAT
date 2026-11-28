@@ -21,7 +21,7 @@ from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.handlers.registry import HandlerSpec, handler, validation_context
 from taskflow.models import RunStatus, TaskDefinition
-from taskflow.storage.memory import InMemoryRunRepository
+from taskflow.storage.memory import InMemoryRunRepository, InMemoryTaskRepository
 from tests.fakes import FakeClock
 
 
@@ -85,6 +85,7 @@ async def test_diamond_with_a_flaky_branch_completes() -> None:
     coordinator = Coordinator(
         registry=registry,
         repo=repo,
+        tasks=InMemoryTaskRepository(),
         runner=Executor(handlers, bus, clock),
         timer=scheduler,
         bus=bus,

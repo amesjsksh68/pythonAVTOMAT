@@ -55,14 +55,17 @@ import heapq
 import itertools
 import logging
 import random
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from taskflow.core.errors import (
+    NotARoot,
     PipelineAlreadyFinished,
     PipelineAlreadyRunning,
     PipelineNotFound,
+    TaskNotFound,
 )
 from taskflow.core.events import (
     EventBus,
@@ -73,11 +76,11 @@ from taskflow.core.events import (
 )
 from taskflow.core.executor import Job, Outcome
 from taskflow.core.policies import Priority, fifo
-from taskflow.core.ports import Clock, RunRepository
+from taskflow.core.ports import Clock, RunRepository, StoredTask, TaskRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
 from taskflow.core.retry import backoff_delay, should_retry
-from taskflow.core.states import transition
-from taskflow.core.ticks import deadline_after, next_tick
+from taskflow.core.states import is_terminal, transition
+from taskflow.core.ticks import deadline_after, missed_ticks, next_tick
 from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
 logger = logging.getLogger(__name__)
@@ -85,6 +88,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_MAX_ACTIVE_RUNS = 1
 RETRY_PREFIX = "retry:"
+INTERRUPTED = "interrupted: the service stopped during this attempt"
+MAX_CATCHUP = 10
+"""At most this many missed ticks of a ``catchup`` root are run (PLAN.md 5.10)."""
 
 _WAITING = frozenset({RunStatus.PENDING, RunStatus.RETRYING})
 """Statuses of a task run that may sit in the ready queue."""
@@ -101,6 +107,8 @@ class Timer(Protocol):
     it calls back ``Coordinator.on_due(key)`` when a key is due."""
 
     def schedule(self, key: str, run_at: float) -> None: ...
+
+    def schedule_many(self, items: Iterable[tuple[str, float]]) -> None: ...
 
     def cancel(self, key: str) -> bool: ...
 
@@ -188,6 +196,7 @@ class Coordinator:
         *,
         registry: TaskRegistry,
         repo: RunRepository,
+        tasks: TaskRepository,
         runner: JobRunner,
         timer: Timer,
         bus: EventBus,
@@ -201,6 +210,10 @@ class Coordinator:
             raise ValueError("max_concurrent and max_active_runs must be >= 1")
         self._registry = registry
         self._repo = repo
+        self._tasks = tasks
+        # Serialises task changes: each one is "change the registry, then persist, undo
+        # on failure", and an undo must not wipe out a change made in between.
+        self._task_lock = asyncio.Lock()
         self._runner = runner
         self._timer = timer
         self._bus = bus
@@ -216,6 +229,8 @@ class Coordinator:
         """Booked retry key -> (pipeline_run_id, task_id)."""
         self._tick_wall: dict[str, float] = {}
         """Root -> wall time of its booked tick (the grid interval ticks stay on)."""
+        self._backlog: dict[str, deque[float]] = {}
+        """Root -> wall times of ticks waiting to run, oldest first (``catchup``)."""
         # The loop holds tasks weakly; keep attempts alive until they finish.
         self._attempts: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -238,27 +253,40 @@ class Coordinator:
         """State of a run that has not finished yet."""
         return self._pipelines.get(pipeline_run_id)
 
-    def add_task(self, task: TaskDefinition) -> None:
-        """Register ``task`` and book its first tick if it is a root."""
-        self._registry.add(task)
-        self._sync_ticks(task.id)
+    async def add_task(self, task: TaskDefinition) -> None:
+        """Register and persist ``task``; book its first tick if it is a root."""
+        await self._change_task(
+            task.id,
+            lambda: self._registry.add(task),
+            lambda: self._tasks.save_task(task, created_at=self._clock.wall()),
+        )
 
-    def replace_task(self, task: TaskDefinition) -> None:
-        """Replace a definition; its ticks are re-planned from now."""
-        self._registry.replace(task)
-        self._sync_ticks(task.id)
+    async def replace_task(self, task: TaskDefinition) -> None:
+        """Replace and persist a definition; its ticks are re-planned from now."""
+        await self._change_task(
+            task.id,
+            lambda: self._registry.replace(task),
+            lambda: self._tasks.save_task(task, created_at=self._clock.wall()),
+        )
 
-    def remove_task(self, task_id: str) -> None:
+    async def remove_task(self, task_id: str) -> None:
         """Delete a task and its booked tick. Active runs keep their snapshot."""
-        self._registry.remove(task_id)
-        self._sync_ticks(task_id)
+        await self._change_task(
+            task_id,
+            lambda: self._registry.remove(task_id),
+            lambda: self._tasks.delete_task(task_id),
+        )
 
     def next_tick_at(self, task_id: str) -> float | None:
         """Wall time of the booked tick of a root, if any."""
         return self._tick_wall.get(task_id)
 
-    async def start_pipeline(self, root: str) -> PipelineRun:
+    async def start_pipeline(self, root: str, *, scheduled_for: float | None = None) -> PipelineRun:
         """Start a run of the pipeline rooted at ``root``.
+
+        ``scheduled_for`` is the wall time of the tick this run is for (``None`` for a
+        manual trigger). The deadline is counted from it, so a catch-up run of the
+        09:00 tick started at 12:00 is due at 09:30 — late already, which is the truth.
 
         ``TaskNotFound`` / ``NotARoot`` from the registry; ``PipelineAlreadyRunning``
         if ``root`` already has ``max_active_runs`` unfinished runs.
@@ -274,7 +302,9 @@ class Coordinator:
             record, root_run = await self._repo.create_pipeline_run(
                 root_task=root,
                 started_at=started_at,
-                deadline_at=_deadline(spec.tasks[root], started_at),
+                deadline_at=_deadline(
+                    spec.tasks[root], started_at if scheduled_for is None else scheduled_for
+                ),
             )
         except BaseException:
             self._release_root(root)
@@ -329,6 +359,175 @@ class Coordinator:
             task.cancel()
         await asyncio.gather(*attempts, return_exceptions=True)
 
+    async def recover(self) -> None:
+        """Rebuild the in-memory state from storage on startup (PLAN.md 5.10).
+
+        1. Load the stored definitions into the registry and validate the graph.
+        2. Attempts that were RUNNING when the process died become RETRYING if they
+           have attempts left, FAILED otherwise.
+        3. Rebuild the ``PipelineState`` of every unfinished run and put its ready
+           tasks into the dispatcher's queue.
+        4. Book the next tick of every root, all at once (one ``heapify``); queue the
+           missed ticks of ``catchup`` roots and start them in order.
+
+        Call once, before the scheduler loop and the API start: nothing else may touch
+        the coordinator while it runs.
+        """
+        stored = await self._tasks.list_tasks()
+        self._registry.load(s.definition for s in stored)
+        for record in await self._repo.unfinished_pipeline_runs():
+            await self._resume(record)
+        await self._book_startup_ticks(stored)
+        for root in sorted(self._backlog):
+            await self._drain_backlog(root)
+
+    # -- recovery ---------------------------------------------------------------------
+
+    async def _resume(self, record: PipelineRun) -> None:
+        """Rebuild one unfinished run from its task runs and carry it on.
+
+        The run continues on the *current* definitions: the snapshot it started with
+        lived in memory only. If its root is gone or no longer a root, it cannot go on
+        and is closed as CANCELLED.
+
+        Facts recovered from the stored statuses alone:
+
+        * any CANCELLED task means the run was being cancelled (cancelling is the only
+          way a task becomes CANCELLED), so ``cancelled`` is restored without a column;
+        * any FAILED task means the run failed;
+        * a task that waited for its backoff (RETRYING) is ready at once: its retry
+          moment lived in the Scheduler's memory, and waiting again from zero would only
+          delay it.
+        """
+        runs = {run.task_id: run for run in await self._repo.pipeline_task_runs(record.id)}
+        try:
+            spec = self._registry.pipeline(record.root_task)
+        except (TaskNotFound, NotARoot):
+            await self._abandon(record, runs)
+            return
+
+        cancelled = any(run.status is RunStatus.CANCELLED for run in runs.values())
+        for task_id, run in sorted(runs.items()):
+            if run.status is RunStatus.RUNNING:
+                task = spec.tasks.get(task_id)
+                retry = task is not None and not cancelled and run.attempt < task.retry.max_attempts
+                runs[task_id] = await self._interrupt(run, retry=retry)
+
+        mine = {task_id: run for task_id, run in runs.items() if task_id in spec.tasks}
+        state = PipelineState(
+            run_id=record.id,
+            remaining={
+                task: sum(
+                    p not in mine or mine[p].status is not RunStatus.SUCCESS
+                    for p in spec.dag.parents[task]
+                )
+                for task in spec.tasks
+            },
+            done={task_id for task_id, run in mine.items() if is_terminal(run.status)},
+            failed=any(run.status is RunStatus.FAILED for run in mine.values()),
+            cancelled=cancelled,
+            record=record,
+            spec=spec,
+            runs=mine,
+        )
+        self._pipelines[record.id] = state
+        self._active_by_root[spec.root] += 1
+        logger.info("pipeline resumed", extra={"run_id": record.id, "task_id": spec.root})
+        async with state.lock:
+            await self._close_gaps(state)
+            await self._maybe_finish(state)
+
+    async def _close_gaps(self, state: PipelineState) -> None:
+        """Finish what the dead process decided but did not get to write, then enqueue.
+
+        The coordinator writes a status first and the consequences after (children
+        PENDING, descendants SKIPPED), so a crash in between leaves gaps: a success
+        whose ready child has no run, a failure whose descendants were not skipped.
+        """
+        if state.cancelled:
+            await self._cancel_waiting(state)
+            return
+        for task_id, run in sorted(state.runs.items()):
+            if run.status is RunStatus.FAILED:
+                await self._skip_descendants(state, task_id)
+        for task_id in sorted(state.spec.tasks):
+            if task_id not in state.runs and state.remaining[task_id] == 0:
+                state.runs[task_id] = await self._repo.create_task_run(
+                    pipeline_run_id=state.run_id,
+                    task_id=task_id,
+                    status=RunStatus.PENDING,
+                    scheduled_at=self._clock.wall(),
+                )
+        # Creation order approximates the order in which they became ready.
+        for run in sorted(state.runs.values(), key=lambda r: r.id):
+            if run.status in _WAITING:
+                self._enqueue(state, run.task_id)
+
+    async def _interrupt(self, run: TaskRun, *, retry: bool) -> TaskRun:
+        """Close an attempt the dead process never finished (RUNNING in storage)."""
+        status = RunStatus.RETRYING if retry else RunStatus.FAILED
+        run = run.model_copy(
+            update={
+                "status": transition(run.status, status),
+                "finished_at": self._clock.wall(),
+                "error": INTERRUPTED,
+            }
+        )
+        await self._repo.save_task_run(run)
+        logger.warning(
+            "attempt interrupted by a restart: %s",
+            status,
+            extra={"run_id": run.pipeline_run_id, "task_id": run.task_id, "attempt": run.attempt},
+        )
+        return run
+
+    async def _abandon(self, record: PipelineRun, runs: dict[str, TaskRun]) -> None:
+        """Close a run whose pipeline no longer exists: nothing can carry it on."""
+        for run in runs.values():
+            if run.status is RunStatus.RUNNING:
+                await self._interrupt(run, retry=False)
+            elif run.status in _WAITING:
+                status = transition(run.status, RunStatus.CANCELLED)
+                await self._repo.save_task_run(
+                    run.model_copy(update={"status": status, "finished_at": self._clock.wall()})
+                )
+        finished_at = self._clock.wall()
+        await self._repo.save_pipeline_run(
+            record.model_copy(update={"status": RunStatus.CANCELLED, "finished_at": finished_at})
+        )
+        logger.warning(
+            "pipeline abandoned: its root is gone",
+            extra={"run_id": record.id, "task_id": record.root_task},
+        )
+        await self._bus.publish(
+            PipelineFinished(
+                pipeline_run_id=record.id,
+                root_task=record.root_task,
+                status=RunStatus.CANCELLED,
+                finished_at=finished_at,
+            )
+        )
+
+    async def _change_task(
+        self, task_id: str, change: Callable[[], None], persist: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Validate in the registry first, then persist; undo the registry on failure.
+
+        The registry is the judge of validity (cycles, pipeline rule), so it goes first
+        and a refused change never reaches the database. If writing fails, the registry
+        returns to its snapshot, so memory and storage never disagree. Ticks follow only
+        a change that is both valid and stored.
+        """
+        async with self._task_lock:
+            before = self._registry.snapshot()
+            change()
+            try:
+                await persist()
+            except BaseException:
+                self._registry.restore(before)
+                raise
+            self._sync_ticks(task_id)
+
     # -- ticks ------------------------------------------------------------------------
 
     def _sync_ticks(self, task_id: str) -> None:
@@ -337,6 +536,7 @@ class Coordinator:
         if task is None or task.schedule is None or not task.enabled:
             self._timer.cancel(task_id)
             self._tick_wall.pop(task_id, None)
+            self._backlog.pop(task_id, None)
             return
         self._plan_tick(task, previous=None)
 
@@ -359,10 +559,72 @@ class Coordinator:
         if task is None or task.schedule is None or not task.enabled:
             return  # deleted or disabled after the tick was booked
         self._plan_tick(task, previous)
+        tick = self._clock.wall() if previous is None else previous
+        backlog = self._backlog.get(task_id)
+        if backlog:
+            # Catch-up runs are still queued: this tick waits behind them, in order.
+            backlog.append(tick)
+            await self._drain_backlog(task_id)
+            return
         try:
-            await self.start_pipeline(task_id)
+            await self.start_pipeline(task_id, scheduled_for=tick)
         except PipelineAlreadyRunning:
             logger.info("tick skipped: previous run still active", extra={"task_id": task_id})
+
+    async def _book_startup_ticks(self, stored: list[StoredTask]) -> None:
+        """Plan every root's ticks from the last moment it is known to have fired.
+
+        That moment (the *anchor*) is the start of its latest run, or its registration
+        if it never ran. It keeps interval roots on their grid across a restart, tells
+        whether a ``once`` root already fired, and bounds what was missed while the
+        service was down: ticks in ``(anchor, now]``.
+
+        * ``catchup=False`` — missed ticks are dropped; the next tick is the first
+          one after now.
+        * ``catchup=True`` — the latest ``MAX_CATCHUP`` missed ticks are queued and run
+          one after another (as ``max_active_runs`` allows), oldest first.
+
+        Runs are not marked as "tick" or "manual" in storage, so a manual trigger
+        moves the anchor too: an interval grid continues from the trigger after a
+        restart (while running, only ticks move it), and a tick is counted as done
+        if a manual run started after it — the work was done anyway.
+        """
+        now_wall, now = self._clock.wall(), self._clock.now()
+        bookings: list[tuple[str, float]] = []
+        for entry in stored:
+            task = entry.definition
+            if task.schedule is None or not task.enabled:
+                continue
+            last_start = await self._repo.last_pipeline_started_at(task.id)
+            anchor = entry.created_at if last_start is None else max(last_start, entry.created_at)
+            if task.catchup:
+                missed = missed_ticks(
+                    task.schedule, since=anchor, until=now_wall, limit=MAX_CATCHUP
+                )
+                if missed:
+                    self._backlog[task.id] = deque(missed, maxlen=MAX_CATCHUP)
+                    logger.info(
+                        "catching up %d missed tick(s)", len(missed), extra={"task_id": task.id}
+                    )
+            tick = next_tick(task.schedule, after=now_wall, previous=anchor)
+            if tick is not None:
+                self._tick_wall[task.id] = tick
+                bookings.append((task.id, now + (tick - now_wall)))
+        self._timer.schedule_many(bookings)
+
+    async def _drain_backlog(self, root: str) -> None:
+        """Start queued catch-up ticks of ``root`` while ``max_active_runs`` allows.
+
+        Called after startup and whenever a run of ``root`` finishes. Safe to call
+        twice at once: ``start_pipeline`` reserves its slot before its first ``await``.
+        A queue never outlives its root: deleting the root, disabling it or removing
+        its schedule drops the queue in ``_sync_ticks``.
+        """
+        backlog = self._backlog.get(root)
+        while backlog and self._active_by_root[root] < self._max_active_runs:
+            await self.start_pipeline(root, scheduled_for=backlog.popleft())
+        if not backlog:
+            self._backlog.pop(root, None)
 
     # -- dispatcher -------------------------------------------------------------------
 
@@ -625,6 +887,7 @@ class Coordinator:
                 finished_at=finished_at,
             )
         )
+        await self._drain_backlog(state.spec.root)
 
     def _release_root(self, root: str) -> None:
         self._active_by_root[root] -= 1

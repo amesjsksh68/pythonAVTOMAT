@@ -10,6 +10,7 @@ moment: ``clock.now() + (wall_target - clock.wall())``.
 from __future__ import annotations
 
 import math
+from collections import deque
 from datetime import datetime, time, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -21,10 +22,11 @@ from taskflow.models import Schedule
 def next_tick(schedule: Schedule, *, after: float, previous: float | None) -> float | None:
     """The first tick strictly after ``after``, or ``None`` if there are no more.
 
-    ``previous`` is the tick that just fired (``None`` when planning the first one).
+    ``previous`` is the last moment the root fired (``None`` if it never did).
 
-    * ``once`` — its moment, if it is still ahead and has not fired yet. A moment
-      already in the past is not run late (``catchup`` handling comes in stage 4).
+    * ``once`` — its moment, if it is still ahead and has not fired yet (it fired if
+      ``previous`` is at or after it). A moment already in the past is not run late
+      here; ``missed_ticks`` reports it for ``catchup``.
     * ``interval`` — the first tick is ``after + step``; later ones stay on the grid
       ``previous + k·step``. If the process fell behind by several steps (a long
       pause), the missed ticks are skipped rather than fired in a burst.
@@ -32,10 +34,9 @@ def next_tick(schedule: Schedule, *, after: float, previous: float | None) -> fl
       ticks missed during a pause are skipped.
     """
     if schedule.kind == "once":
-        if previous is not None:
-            return None
         moment = _parse_moment(schedule.value, schedule.timezone)
-        return moment if moment > after else None
+        fired = previous is not None and previous >= moment
+        return moment if moment > after and not fired else None
     if schedule.kind == "interval":
         step = float(schedule.value)
         if previous is None:
@@ -43,6 +44,26 @@ def next_tick(schedule: Schedule, *, after: float, previous: float | None) -> fl
         steps = max(1, math.floor((after - previous) / step) + 1)
         return previous + steps * step
     return next_after(_cron(schedule.value), after, schedule.timezone)
+
+
+def missed_ticks(schedule: Schedule, *, since: float, until: float, limit: int) -> list[float]:
+    """Ticks in ``(since, until]``, oldest first, keeping only the latest ``limit``.
+
+    ``since`` is the last moment the root fired: the service was down from then on.
+    For ``interval`` the ticks are on the grid ``since + k·step`` and are computed
+    directly, O(limit). ``cron`` is walked tick by tick, O(missed): a per-minute cron
+    down for a week is ~10k steps of a few microseconds each.
+    """
+    if schedule.kind == "interval":
+        step = float(schedule.value)
+        count = math.floor((until - since) / step)
+        return [since + k * step for k in range(max(1, count - limit + 1), count + 1)]
+    found: deque[float] = deque(maxlen=limit)
+    tick = next_tick(schedule, after=since, previous=None)
+    while tick is not None and tick <= until:
+        found.append(tick)
+        tick = next_tick(schedule, after=tick, previous=tick)
+    return list(found)
 
 
 def deadline_after(hhmm: str, timezone: str, start: float) -> float:

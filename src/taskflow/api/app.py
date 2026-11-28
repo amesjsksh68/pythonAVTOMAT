@@ -12,7 +12,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Protocol
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -41,6 +41,14 @@ STATUS_BY_ERROR: dict[type[errors.TaskflowError], int] = {
 """Anything not listed (``InvalidTransition``) is a bug in the core, hence 500."""
 
 
+class Lifecycle(Protocol):
+    """Something the app opens on startup and closes on shutdown (the database)."""
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Core:
     """The assembled core the routes work with (built in ``main.py``)."""
@@ -51,6 +59,8 @@ class Core:
     repo: RunRepository
     validation_context: Mapping[str, object]
     """Context for ``TaskDefinition.model_validate`` (the handler registry)."""
+    resources: tuple[Lifecycle, ...] = ()
+    """Started in order before the core recovers, stopped in reverse after it stops."""
 
 
 def get_core(request: Request) -> Core:
@@ -86,18 +96,31 @@ def create_app(core: Core) -> FastAPI:
 
 @contextlib.asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Start the scheduler loop with the app and stop the core with it."""
+    """Startup sequence (PLAN.md 5.10), then serve, then stop in reverse order.
+
+    Open resources -> recover (tasks, unfinished runs, ticks) -> start the scheduler
+    loop -> serve requests. The API accepts requests only after recovery, so nobody
+    sees a half-restored registry. On shutdown running attempts are cancelled; they
+    stay RUNNING in storage and the next start's recovery deals with them.
+    """
     core: Core = app.state.core
-    loop_task = asyncio.create_task(core.scheduler.run(), name="scheduler")
-    loop_task.add_done_callback(_log_loop_exit)
-    app.state.loop_task = loop_task
-    try:
+    async with contextlib.AsyncExitStack() as stack:
+        for resource in core.resources:
+            await resource.start()
+            stack.push_async_callback(resource.stop)
+        await core.coordinator.recover()
+        loop_task = asyncio.create_task(core.scheduler.run(), name="scheduler")
+        loop_task.add_done_callback(_log_loop_exit)
+        app.state.loop_task = loop_task
+        stack.push_async_callback(_stop_core, core, loop_task)
         yield
-    finally:
-        loop_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await loop_task
-        await core.coordinator.aclose()
+
+
+async def _stop_core(core: Core, loop_task: asyncio.Task[None]) -> None:
+    loop_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await loop_task
+    await core.coordinator.aclose()
 
 
 def _log_loop_exit(task: asyncio.Task[None]) -> None:
