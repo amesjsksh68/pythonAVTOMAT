@@ -9,7 +9,7 @@ import asyncio
 import heapq
 import itertools
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,6 +116,22 @@ class Scheduler:
         heapq.heappush(self._heap, entry)
         self._live[key] = entry
         # Unconditional: the new tick may be earlier than the one the loop sleeps on.
+        self._wakeup.set()
+
+    def schedule_many(self, items: Iterable[tuple[str, float]]) -> None:
+        """Schedule many ``(key, run_at)`` at once: append all, then one ``heapify``.
+
+        Startup books the tick of every root together; n pushes cost O(n log n), one
+        ``heapify`` of the list O(n). Same semantics as ``schedule`` for each item, in
+        order: an existing tick of a key is replaced, and equal times keep FIFO order
+        because ``seq`` grows in the order of ``items``.
+        """
+        for key, run_at in items:
+            self.cancel(key)
+            entry = Entry(run_at, next(self._seq), key)
+            self._heap.append(entry)  # heap order is restored once, below
+            self._live[key] = entry
+        heapq.heapify(self._heap)
         self._wakeup.set()
 
     def cancel(self, key: str) -> bool:
