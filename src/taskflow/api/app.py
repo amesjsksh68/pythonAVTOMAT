@@ -63,7 +63,7 @@ CoreDep = Annotated[Core, Depends(get_core)]
 
 def create_app(core: Core) -> FastAPI:
     # Imported here: the route modules import CoreDep from this module.
-    from taskflow.api import routes_tasks
+    from taskflow.api import routes_runs, routes_tasks
 
     app = FastAPI(title="Taskflow", lifespan=_lifespan)
     app.state.core = core
@@ -71,6 +71,7 @@ def create_app(core: Core) -> FastAPI:
     app.add_exception_handler(errors.TaskflowError, _core_error)  # type: ignore[arg-type]
     app.add_exception_handler(ValidationError, _validation_error)  # type: ignore[arg-type]
     app.include_router(routes_tasks.router)
+    app.include_router(routes_runs.router)
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:
