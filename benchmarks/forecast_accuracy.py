@@ -2,7 +2,11 @@
 
 Runs a synthetic pipeline many times with the ``sleep`` handler (jitter + outliers),
 recording forecast snapshots at the 25 / 50 / 75 % milestones and actual finish times.
-Then prints a table of MAE and RMSE for each (method x strategy) combination.
+Then prints:
+  - MAE / RMSE table for each (method x strategy) combination.
+  - Remaining-method comparison: "simulation" (heuristic) vs "sim_cond_remaining".
+  - Monte Carlo p10-p90 coverage (stage 5b): fraction of runs where actual
+    finish falls inside the [p10, p90] interval.
 
 Usage::
 
@@ -32,6 +36,7 @@ from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
+from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.policies import fifo
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
@@ -119,6 +124,7 @@ async def _run_once(repo: _TrackingRepo, run_index: int, max_concurrent: int) ->
     )
 
     estimator = DurationEstimator(default_strategy="median", alpha=0.3)
+    mc_engine = MonteCarloEngine(rng=random.Random(run_index + 10000), n_trials=200)
 
     def _get_spec(run_id: int) -> object:
         state = coordinator.active_pipeline(run_id)
@@ -131,6 +137,7 @@ async def _run_once(repo: _TrackingRepo, run_index: int, max_concurrent: int) ->
         workers=max_concurrent,
         priority=fifo,
         get_pipeline_spec=_get_spec,  # type: ignore[arg-type]
+        mc_engine=mc_engine,
     )
     forecaster.subscribe(bus)
     await forecaster.warm_up()
@@ -185,26 +192,30 @@ def _rmse(errors: list[float]) -> float:
 
 
 def print_table(snapshots: list[_Snapshot], actual: dict[int, float]) -> None:
-    methods = sorted({s.method for s in snapshots})
-    strategies = sorted({s.strategy for s in snapshots})
-    milestones = sorted({s.progress for s in snapshots})
+    # Separate MC snapshots (p10/p50/p90) from point-estimate snapshots.
+    mc_snaps = [s for s in snapshots if s.method == "montecarlo"]
+    point_snaps = [s for s in snapshots if s.method != "montecarlo"]
+
+    methods = sorted({s.method for s in point_snaps})
+    strategies = sorted({s.strategy for s in point_snaps})
+    milestones = sorted({s.progress for s in point_snaps})
 
     print()
     print("Forecast accuracy — MAE / RMSE (seconds)")
-    print("=" * 70)
+    print("=" * 78)
 
     header = (
-        f"{'Milestone':>10}  {'Method':>12}  {'Strategy':>10}  {'MAE':>8}  {'RMSE':>8}  {'N':>5}"
+        f"{'Milestone':>10}  {'Method':>22}  {'Strategy':>10}  {'MAE':>8}  {'RMSE':>8}  {'N':>5}"
     )
     print(header)
-    print("-" * 70)
+    print("-" * 78)
 
     for milestone in milestones:
         for method in methods:
             for strategy in strategies:
                 errors = [
                     s.predicted_finish_at - actual[s.pipeline_run_id]
-                    for s in snapshots
+                    for s in point_snaps
                     if s.progress == milestone
                     and s.method == method
                     and s.strategy == strategy
@@ -214,10 +225,55 @@ def print_table(snapshots: list[_Snapshot], actual: dict[int, float]) -> None:
                 mae = _mae(errors)
                 rmse = _rmse(errors)
                 print(
-                    f"{milestone:>10.0%}  {method:>12}  {strategy:>10}  "
+                    f"{milestone:>10.0%}  {method:>22}  {strategy:>10}  "
                     f"{mae:>8.2f}  {rmse:>8.2f}  {n:>5}"
                 )
         print()
+
+    # Monte Carlo p10-p90 coverage.
+    if mc_snaps:
+        _print_mc_coverage(mc_snaps, actual)
+
+
+def _print_mc_coverage(mc_snaps: list[_Snapshot], actual: dict[int, float]) -> None:
+    """Print p10-p90 interval coverage for Monte Carlo snapshots."""
+    milestones = sorted({s.progress for s in mc_snaps})
+    print("Monte Carlo coverage — fraction of runs where actual finish is in [p10, p90]")
+    print("=" * 60)
+    print(f"{'Milestone':>10}  {'Coverage':>12}  {'N':>5}")
+    print("-" * 60)
+    for milestone in milestones:
+        # Collect (p10, p90) pairs and actual values per run.
+        run_ids = {s.pipeline_run_id for s in mc_snaps if s.progress == milestone}
+        covered = 0
+        total = 0
+        for rid in run_ids:
+            if rid not in actual:
+                continue
+            p10 = next(
+                (
+                    s.predicted_finish_at
+                    for s in mc_snaps
+                    if s.pipeline_run_id == rid and s.progress == milestone and s.strategy == "p10"
+                ),
+                None,
+            )
+            p90 = next(
+                (
+                    s.predicted_finish_at
+                    for s in mc_snaps
+                    if s.pipeline_run_id == rid and s.progress == milestone and s.strategy == "p90"
+                ),
+                None,
+            )
+            if p10 is None or p90 is None:
+                continue
+            total += 1
+            if p10 <= actual[rid] <= p90:
+                covered += 1
+        coverage = covered / total if total else float("nan")
+        print(f"{milestone:>10.0%}  {coverage:>12.1%}  {total:>5}")
+    print()
 
 
 async def main(n_runs: int, workers: int) -> None:
