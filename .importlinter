@@ -1,0 +1,29 @@
+[importlinter]
+root_package = taskflow
+include_external_packages = True
+
+[importlinter:contract:core-isolation]
+name = core does not depend on adapters
+type = forbidden
+source_modules =
+    taskflow.core
+forbidden_modules =
+    taskflow.api
+    taskflow.storage
+    taskflow.notify
+    taskflow.handlers
+    taskflow.worker
+# taskflow.main and taskflow.config are added here once those modules exist:
+# import-linter refuses to run with contracts on missing modules.
+
+[importlinter:contract:core-no-io-libraries]
+name = core does not use web, database or HTTP libraries directly
+type = forbidden
+source_modules =
+    taskflow.core
+forbidden_modules =
+    fastapi
+    uvicorn
+    aiosqlite
+    httpx
+    pandas
