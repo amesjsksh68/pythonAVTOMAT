@@ -1,0 +1,29 @@
+[
+  {
+    "id": "fetch_rates",
+    "handler": "flaky",
+    "params": {"p": 0.3, "seconds": 2},
+    "schedule": {"kind": "cron", "value": "0 9 * * *", "timezone": "Asia/Yekaterinburg"},
+    "retry": {"max_attempts": 4, "base_delay": 2, "max_delay": 10},
+    "timeout": 30,
+    "deadline": "09:30"
+  },
+  {
+    "id": "compute_stats",
+    "handler": "sleep",
+    "params": {"seconds": 4, "jitter": 0.3},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "build_report",
+    "handler": "sleep",
+    "params": {"seconds": 6, "jitter": 0.3, "outlier_p": 0.1, "outlier_factor": 3},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "send_summary",
+    "handler": "send_telegram",
+    "params": {"text": "Курсы обновлены, сводка готова"},
+    "depends_on": ["compute_stats", "build_report"]
+  }
+]
