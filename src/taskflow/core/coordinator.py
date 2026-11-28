@@ -32,6 +32,11 @@ with attempts left becomes RETRYING and schedules the key ``retry:<task_run_id>`
 ``now + backoff``. When the key is due the task goes back into the ready queue like any
 other ready task. While waiting for its backoff it holds no worker slot.
 
+Cancelling a run cancels what waits (PENDING, RETRYING, not created yet) but lets
+running attempts finish — the state machine has no RUNNING -> CANCELLED, and killing a
+half-done side effect is worse than letting it complete. The run ends CANCELLED once
+the last of them is done; their outcomes no longer start children or retries.
+
 The coordinator awaits ``runner.execute(job)`` directly instead of reacting to the
 executor's events: the outcome cannot be lost, and the slot is released in a
 ``finally`` even if the attempt is cancelled. Events stay for observers (storage,
@@ -49,7 +54,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from taskflow.core.errors import PipelineAlreadyRunning
+from taskflow.core.errors import (
+    PipelineAlreadyFinished,
+    PipelineAlreadyRunning,
+    PipelineNotFound,
+)
 from taskflow.core.events import (
     EventBus,
     PipelineFinished,
@@ -152,6 +161,7 @@ class PipelineState:
     running: dict[str, float] = field(default_factory=dict)
     """task_id -> monotonic start of the current attempt (for the forecast)."""
     failed: bool = False
+    cancelled: bool = False
     record: PipelineRun
     spec: PipelineSpec
     runs: dict[str, TaskRun] = field(default_factory=dict)
@@ -251,6 +261,28 @@ class Coordinator:
         logger.info("pipeline started", extra={"run_id": record.id, "task_id": root})
         self._enqueue(state, root)
         return record
+
+    async def cancel_pipeline(self, pipeline_run_id: int) -> PipelineRun:
+        """Cancel an active run. Idempotent while the run is still finishing.
+
+        ``PipelineNotFound`` for an unknown id, ``PipelineAlreadyFinished`` for a run
+        that is over. Returns the record (still RUNNING if attempts are in flight).
+        """
+        state = self._pipelines.get(pipeline_run_id)
+        if state is None:
+            record = await self._repo.get_pipeline_run(pipeline_run_id)
+            if record is None:
+                raise PipelineNotFound(pipeline_run_id)
+            raise PipelineAlreadyFinished(pipeline_run_id, record.status)
+        async with state.lock:
+            if state.run_id not in self._pipelines:  # finished while we waited
+                raise PipelineAlreadyFinished(pipeline_run_id, state.record.status)
+            if not state.cancelled:
+                logger.info("pipeline cancelled", extra={"run_id": state.run_id})
+                state.cancelled = True
+                await self._cancel_waiting(state)
+                await self._maybe_finish(state)
+        return state.record
 
     async def on_due(self, key: str) -> None:
         """Scheduler callback: a booked key is due."""
@@ -356,6 +388,8 @@ class Coordinator:
     async def _on_success(self, state: PipelineState, outcome: RunSucceeded) -> None:
         run = self._finish(state, outcome.task_id, RunStatus.SUCCESS, duration=outcome.duration)
         await self._repo.save_task_run(run)
+        if state.cancelled:
+            return  # children were already cancelled
         # Sorted: siblings that become ready together enter the queue, and so start,
         # in a deterministic order.
         for child in sorted(state.spec.dag.children[outcome.task_id]):
@@ -372,7 +406,7 @@ class Coordinator:
     async def _on_failure(self, state: PipelineState, outcome: RunFailed) -> None:
         policy = state.spec.tasks[outcome.task_id].retry
         attempt = state.runs[outcome.task_id].attempt
-        if should_retry(policy, attempt, retryable=outcome.retryable):
+        if not state.cancelled and should_retry(policy, attempt, retryable=outcome.retryable):
             # attempt is 1-based and counts the one that just failed; backoff_delay
             # takes the 0-based number of the retry: the first retry is number 0.
             await self._book_retry(state, outcome, backoff_delay(policy, attempt - 1, self._rng))
@@ -461,13 +495,56 @@ class Coordinator:
                 scheduled_at=now,
             )
 
+    async def _cancel_waiting(self, state: PipelineState) -> None:
+        """CANCELLED for every task that is not running and not finished yet.
+
+        Queue entries of cancelled tasks are left in the heap; ``_dispatch`` skips
+        them because their status is no longer waiting (lazy deletion).
+        """
+        cancelled: list[TaskRun] = []
+        for task_id in sorted(state.runs):
+            run = state.runs[task_id]
+            if run.status not in _WAITING:
+                continue
+            if run.status is RunStatus.RETRYING:
+                key = f"{RETRY_PREFIX}{run.id}"
+                self._timer.cancel(key)
+                self._retries.pop(key, None)
+            cancelled.append(
+                self._finish(
+                    state,
+                    task_id,
+                    RunStatus.CANCELLED,
+                    duration=run.duration_sec,
+                    error=run.error,
+                )
+            )
+        never_created = sorted(t for t in state.spec.tasks if t not in state.runs)
+        state.done.update(never_created)
+        # All decisions above are synchronous; persisting comes after.
+        for run in cancelled:
+            await self._repo.save_task_run(run)
+        now = self._clock.wall()
+        for task_id in never_created:
+            state.runs[task_id] = await self._repo.create_task_run(
+                pipeline_run_id=state.run_id,
+                task_id=task_id,
+                status=RunStatus.CANCELLED,
+                scheduled_at=now,
+            )
+
     async def _maybe_finish(self, state: PipelineState) -> None:
         if len(state.done) < len(state.spec.tasks) or state.run_id not in self._pipelines:
             return
         # Removed before any await, so a concurrent caller cannot finish it twice.
         del self._pipelines[state.run_id]
         self._release_root(state.spec.root)
-        status = RunStatus.FAILED if state.failed else RunStatus.SUCCESS
+        if state.cancelled:
+            status = RunStatus.CANCELLED
+        elif state.failed:
+            status = RunStatus.FAILED
+        else:
+            status = RunStatus.SUCCESS
         finished_at = self._clock.wall()
         state.record = state.record.model_copy(
             update={"status": status, "finished_at": finished_at}
