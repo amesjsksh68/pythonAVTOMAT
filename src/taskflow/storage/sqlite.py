@@ -184,6 +184,13 @@ class SqliteStorage:
         )
         return PipelineRun.model_validate(dict(rows[0])) if rows else None
 
+    async def unfinished_pipeline_runs(self) -> list[PipelineRun]:
+        rows = await self._fetch(
+            f"SELECT {_PIPELINE_COLUMNS} FROM pipeline_runs WHERE status = ? ORDER BY id",
+            (RunStatus.RUNNING,),
+        )
+        return [PipelineRun.model_validate(dict(row)) for row in rows]
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         rows = await self._fetch(
             f"SELECT {_TASK_RUN_COLUMNS} FROM task_runs WHERE pipeline_run_id = ? ORDER BY id",

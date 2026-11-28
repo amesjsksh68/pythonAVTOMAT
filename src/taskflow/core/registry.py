@@ -20,7 +20,7 @@ Validation order, from the most to the least specific message:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from taskflow.core.dag import Dag, find_cycle
@@ -134,6 +134,14 @@ class TaskRegistry:
         """Replace the definition with the same id; ``TaskNotFound`` if there is none."""
         self.get(task.id)
         self._commit({**self._tasks, task.id: task})
+
+    def load(self, tasks: Iterable[TaskDefinition]) -> None:
+        """Replace everything with ``tasks`` (startup), validated as one change.
+
+        One commit rather than ``add`` per task: stored definitions come in id order,
+        and adding a task before its dependencies would be refused.
+        """
+        self._commit({task.id: task for task in tasks})
 
     def remove(self, task_id: str) -> None:
         """Delete a task nobody depends on; ``TaskHasDependents`` otherwise."""

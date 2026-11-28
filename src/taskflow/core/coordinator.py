@@ -61,9 +61,11 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from taskflow.core.errors import (
+    NotARoot,
     PipelineAlreadyFinished,
     PipelineAlreadyRunning,
     PipelineNotFound,
+    TaskNotFound,
 )
 from taskflow.core.events import (
     EventBus,
@@ -77,7 +79,7 @@ from taskflow.core.policies import Priority, fifo
 from taskflow.core.ports import Clock, RunRepository, TaskRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
 from taskflow.core.retry import backoff_delay, should_retry
-from taskflow.core.states import transition
+from taskflow.core.states import is_terminal, transition
 from taskflow.core.ticks import deadline_after, next_tick
 from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
@@ -86,6 +88,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_MAX_ACTIVE_RUNS = 1
 RETRY_PREFIX = "retry:"
+INTERRUPTED = "interrupted: the service stopped during this attempt"
 
 _WAITING = frozenset({RunStatus.PENDING, RunStatus.RETRYING})
 """Statuses of a task run that may sit in the ready queue."""
@@ -343,6 +346,153 @@ class Coordinator:
         for task in attempts:
             task.cancel()
         await asyncio.gather(*attempts, return_exceptions=True)
+
+    async def recover(self) -> None:
+        """Rebuild the in-memory state from storage on startup (PLAN.md 5.10).
+
+        1. Load the stored definitions into the registry and validate the graph.
+        2. Attempts that were RUNNING when the process died become RETRYING if they
+           have attempts left, FAILED otherwise.
+        3. Rebuild the ``PipelineState`` of every unfinished run and put its ready
+           tasks into the dispatcher's queue.
+        4. Book the ticks of every root.
+
+        Call once, before the scheduler loop and the API start: nothing else may touch
+        the coordinator while it runs.
+        """
+        stored = await self._tasks.list_tasks()
+        self._registry.load(s.definition for s in stored)
+        for record in await self._repo.unfinished_pipeline_runs():
+            await self._resume(record)
+        for task in self._registry.all():
+            self._sync_ticks(task.id)
+
+    # -- recovery ---------------------------------------------------------------------
+
+    async def _resume(self, record: PipelineRun) -> None:
+        """Rebuild one unfinished run from its task runs and carry it on.
+
+        The run continues on the *current* definitions: the snapshot it started with
+        lived in memory only. If its root is gone or no longer a root, it cannot go on
+        and is closed as CANCELLED.
+
+        Facts recovered from the stored statuses alone:
+
+        * any CANCELLED task means the run was being cancelled (cancelling is the only
+          way a task becomes CANCELLED), so ``cancelled`` is restored without a column;
+        * any FAILED task means the run failed;
+        * a task that waited for its backoff (RETRYING) is ready at once: its retry
+          moment lived in the Scheduler's memory, and waiting again from zero would only
+          delay it.
+        """
+        runs = {run.task_id: run for run in await self._repo.pipeline_task_runs(record.id)}
+        try:
+            spec = self._registry.pipeline(record.root_task)
+        except (TaskNotFound, NotARoot):
+            await self._abandon(record, runs)
+            return
+
+        cancelled = any(run.status is RunStatus.CANCELLED for run in runs.values())
+        for task_id, run in sorted(runs.items()):
+            if run.status is RunStatus.RUNNING:
+                task = spec.tasks.get(task_id)
+                retry = task is not None and not cancelled and run.attempt < task.retry.max_attempts
+                runs[task_id] = await self._interrupt(run, retry=retry)
+
+        mine = {task_id: run for task_id, run in runs.items() if task_id in spec.tasks}
+        state = PipelineState(
+            run_id=record.id,
+            remaining={
+                task: sum(
+                    p not in mine or mine[p].status is not RunStatus.SUCCESS
+                    for p in spec.dag.parents[task]
+                )
+                for task in spec.tasks
+            },
+            done={task_id for task_id, run in mine.items() if is_terminal(run.status)},
+            failed=any(run.status is RunStatus.FAILED for run in mine.values()),
+            cancelled=cancelled,
+            record=record,
+            spec=spec,
+            runs=mine,
+        )
+        self._pipelines[record.id] = state
+        self._active_by_root[spec.root] += 1
+        logger.info("pipeline resumed", extra={"run_id": record.id, "task_id": spec.root})
+        async with state.lock:
+            await self._close_gaps(state)
+            await self._maybe_finish(state)
+
+    async def _close_gaps(self, state: PipelineState) -> None:
+        """Finish what the dead process decided but did not get to write, then enqueue.
+
+        The coordinator writes a status first and the consequences after (children
+        PENDING, descendants SKIPPED), so a crash in between leaves gaps: a success
+        whose ready child has no run, a failure whose descendants were not skipped.
+        """
+        if state.cancelled:
+            await self._cancel_waiting(state)
+            return
+        for task_id, run in sorted(state.runs.items()):
+            if run.status is RunStatus.FAILED:
+                await self._skip_descendants(state, task_id)
+        for task_id in sorted(state.spec.tasks):
+            if task_id not in state.runs and state.remaining[task_id] == 0:
+                state.runs[task_id] = await self._repo.create_task_run(
+                    pipeline_run_id=state.run_id,
+                    task_id=task_id,
+                    status=RunStatus.PENDING,
+                    scheduled_at=self._clock.wall(),
+                )
+        # Creation order approximates the order in which they became ready.
+        for run in sorted(state.runs.values(), key=lambda r: r.id):
+            if run.status in _WAITING:
+                self._enqueue(state, run.task_id)
+
+    async def _interrupt(self, run: TaskRun, *, retry: bool) -> TaskRun:
+        """Close an attempt the dead process never finished (RUNNING in storage)."""
+        status = RunStatus.RETRYING if retry else RunStatus.FAILED
+        run = run.model_copy(
+            update={
+                "status": transition(run.status, status),
+                "finished_at": self._clock.wall(),
+                "error": INTERRUPTED,
+            }
+        )
+        await self._repo.save_task_run(run)
+        logger.warning(
+            "attempt interrupted by a restart: %s",
+            status,
+            extra={"run_id": run.pipeline_run_id, "task_id": run.task_id, "attempt": run.attempt},
+        )
+        return run
+
+    async def _abandon(self, record: PipelineRun, runs: dict[str, TaskRun]) -> None:
+        """Close a run whose pipeline no longer exists: nothing can carry it on."""
+        for run in runs.values():
+            if run.status is RunStatus.RUNNING:
+                await self._interrupt(run, retry=False)
+            elif run.status in _WAITING:
+                status = transition(run.status, RunStatus.CANCELLED)
+                await self._repo.save_task_run(
+                    run.model_copy(update={"status": status, "finished_at": self._clock.wall()})
+                )
+        finished_at = self._clock.wall()
+        await self._repo.save_pipeline_run(
+            record.model_copy(update={"status": RunStatus.CANCELLED, "finished_at": finished_at})
+        )
+        logger.warning(
+            "pipeline abandoned: its root is gone",
+            extra={"run_id": record.id, "task_id": record.root_task},
+        )
+        await self._bus.publish(
+            PipelineFinished(
+                pipeline_run_id=record.id,
+                root_task=record.root_task,
+                status=RunStatus.CANCELLED,
+                finished_at=finished_at,
+            )
+        )
 
     async def _change_task(
         self, task_id: str, change: Callable[[], None], persist: Callable[[], Awaitable[None]]

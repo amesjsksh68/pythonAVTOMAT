@@ -79,6 +79,9 @@ class InMemoryRunRepository:
     async def get_pipeline_run(self, pipeline_run_id: int) -> PipelineRun | None:
         return self._pipelines.get(pipeline_run_id)
 
+    async def unfinished_pipeline_runs(self) -> list[PipelineRun]:
+        return [p for p in self._pipelines.values() if p.status is RunStatus.RUNNING]
+
     async def pipeline_task_runs(self, pipeline_run_id: int) -> list[TaskRun]:
         return [r for r in self._task_runs.values() if r.pipeline_run_id == pipeline_run_id]
 

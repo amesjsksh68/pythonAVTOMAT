@@ -11,6 +11,7 @@ from typing import Any
 
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import Event, EventBus
+from taskflow.core.ports import RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.models import RunStatus, TaskDefinition
@@ -25,8 +26,8 @@ SEED = 42
 @dataclass
 class Env:
     registry: TaskRegistry
-    repo: InMemoryRunRepository
-    tasks: InMemoryTaskRepository
+    repo: RunRepository
+    tasks: TaskRepository
     runner: FakeRunner
     clock: FakeClock
     scheduler: Scheduler
@@ -58,13 +59,22 @@ class Env:
                 await loop
 
 
-def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: int = 1) -> Env:
+def make_env(
+    *tasks: TaskDefinition,
+    max_concurrent: int = 4,
+    max_active_runs: int = 1,
+    repo: RunRepository | None = None,
+    tasks_repo: TaskRepository | None = None,
+    clock: FakeClock | None = None,
+) -> Env:
+    """A coordinator on fakes. ``tasks`` go straight into the registry (not stored);
+    pass ``repo`` / ``tasks_repo`` / ``clock`` to share them between two "processes"."""
     registry = TaskRegistry()
     for task in tasks:
         registry.add(task)
-    clock = FakeClock()
-    repo = InMemoryRunRepository()
-    tasks_repo = InMemoryTaskRepository()
+    clock = clock or FakeClock()
+    repo = repo or InMemoryRunRepository()
+    tasks_repo = tasks_repo or InMemoryTaskRepository()
     runner = FakeRunner(clock)
     bus = EventBus()
     coordinator: Coordinator

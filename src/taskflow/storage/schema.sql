@@ -54,3 +54,5 @@ CREATE INDEX IF NOT EXISTS ix_snapshots_run ON forecast_snapshots(pipeline_run_i
 -- Not in the plan's list, but every pipeline view and the recovery read the runs of
 -- one pipeline; without it each of those is a full scan of task_runs.
 CREATE INDEX IF NOT EXISTS ix_runs_pipeline ON task_runs(pipeline_run_id);
+-- Recovery reads the unfinished pipelines on every start.
+CREATE INDEX IF NOT EXISTS ix_pipelines_status ON pipeline_runs(status);
