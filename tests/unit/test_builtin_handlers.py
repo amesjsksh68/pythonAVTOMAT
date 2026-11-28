@@ -24,6 +24,46 @@ async def test_sleep_rejects_negative_seconds() -> None:
         await HANDLERS["sleep"](seconds=-1)
 
 
+def test_sleep_duration_is_exact_by_default() -> None:
+    params = builtin.SleepParams(seconds=2.5)
+    rng = random.Random(0)
+    assert all(builtin.sample_duration(params, rng) == 2.5 for _ in range(100))
+
+
+def test_sleep_jitter_stays_within_bounds() -> None:
+    params = builtin.SleepParams(seconds=10, jitter=0.2)
+    rng = random.Random(0)
+    durations = [builtin.sample_duration(params, rng) for _ in range(1000)]
+
+    assert all(8 <= d <= 12 for d in durations)
+    assert max(durations) - min(durations) > 3  # noise actually spreads the values
+
+
+def test_sleep_outliers_follow_probability_and_factor() -> None:
+    params = builtin.SleepParams(seconds=10, outlier_p=0.1, outlier_factor=4)
+    rng = random.Random(0)
+    durations = [builtin.sample_duration(params, rng) for _ in range(1000)]
+
+    assert set(durations) == {10, 40}
+    assert 70 < durations.count(40) < 130
+
+
+def test_sleep_duration_is_reproducible_with_seed() -> None:
+    params = builtin.SleepParams(seconds=10, jitter=0.5, outlier_p=0.2)
+    first = [builtin.sample_duration(params, random.Random(42)) for _ in range(3)]
+    second = [builtin.sample_duration(params, random.Random(42)) for _ in range(3)]
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"jitter": 1.5}, {"jitter": -0.1}, {"outlier_p": 2}, {"outlier_factor": 0.5}],
+)
+async def test_sleep_rejects_invalid_randomness(params: dict[str, float]) -> None:
+    with pytest.raises(PermanentError):
+        await HANDLERS["sleep"](seconds=1, **params)
+
+
 async def test_flaky_never_fails_with_p0() -> None:
     for _ in range(50):
         await HANDLERS["flaky"](p=0)
