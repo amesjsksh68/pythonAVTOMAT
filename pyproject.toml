@@ -86,7 +86,13 @@ addopts = ["--strict-markers", "--strict-config", "-ra"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # A forgotten await or a crashing background task must fail the test, not just warn.
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Starlette wants the separate `httpx2` package for TestClient. Adding a dependency
+    # needs agreement (PLAN.md section 0); plain httpx still works, so only this one
+    # warning is silenced.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
 
 [tool.coverage.run]
 source = ["taskflow"]
