@@ -11,8 +11,10 @@ from taskflow.core.events import (
     PipelineFinished,
     RunEvent,
     RunFailed,
+    RunRetryScheduled,
     RunStarted,
     RunSucceeded,
+    SlaAtRisk,
 )
 from taskflow.models import RunStatus
 
@@ -185,3 +187,30 @@ def test_run_failed_carries_classification() -> None:
     )
     assert failed.retryable
     assert isinstance(failed, RunEvent)
+
+
+def test_retry_scheduled_is_a_run_event() -> None:
+    retry = RunRetryScheduled(
+        run_id=1, pipeline_run_id=10, task_id="a", attempt=2, retry_at=1_000.0
+    )
+    assert isinstance(retry, RunEvent)
+
+
+async def test_retry_scheduled_reaches_run_event_subscribers() -> None:
+    bus = EventBus()
+    runs: list[RunEvent] = []
+    bus.subscribe(RunEvent, runs.append)
+    retry = RunRetryScheduled(
+        run_id=1, pipeline_run_id=10, task_id="a", attempt=2, retry_at=1_000.0
+    )
+
+    await bus.publish(retry)
+
+    assert runs == [retry]
+
+
+def test_sla_at_risk_carries_preliminary_flag() -> None:
+    alert = SlaAtRisk(
+        pipeline_run_id=10, root_task="a", late_by=300.0, bottleneck="b", preliminary=True
+    )
+    assert alert.preliminary

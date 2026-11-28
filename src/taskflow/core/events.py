@@ -65,6 +65,15 @@ class RunFailed(RunEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RunRetryScheduled(RunEvent):
+    """The coordinator decided to retry: ``attempt`` is the *upcoming* attempt, which
+    becomes ready at ``retry_at``. The forecaster needs this to know the task is
+    waiting for its backoff rather than failed or running."""
+
+    retry_at: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PipelineFinished(Event):
     pipeline_run_id: int
     root_task: str
@@ -78,6 +87,9 @@ class SlaAtRisk(Event):
     root_task: str
     late_by: float
     bottleneck: str
+    preliminary: bool
+    """The forecast rests on little history (low confidence). The alert is still
+    sent, but marked, rather than suppressed."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
