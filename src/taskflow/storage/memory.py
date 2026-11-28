@@ -109,6 +109,10 @@ class InMemoryRunRepository:
                 buckets.setdefault(run.task_id, []).append(run.duration_sec)
         return {tid: durations[-limit:] for tid, durations in buckets.items()}
 
+    async def run_duration_history(self, limit: int = 50) -> list[dict[str, float]]:
+        # In-memory: no persistent run history for MC bootstrap warm-up.
+        return []
+
     async def save_forecast_snapshot(
         self,
         *,

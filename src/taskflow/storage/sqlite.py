@@ -230,6 +230,34 @@ class SqliteStorage:
             buckets.setdefault(row["task_id"], []).append(row["duration_sec"])
         return {tid: durations[-limit:] for tid, durations in buckets.items()}
 
+    async def run_duration_history(self, limit: int = 50) -> list[dict[str, float]]:
+        """Last ``limit`` fully-successful pipeline runs as [{task_id: duration}].
+
+        A run counts as "fully successful" when its pipeline_run status is SUCCESS.
+        Ordered oldest-first so the warm-up adds in the same order as they happened.
+        """
+        # Fetch the last `limit` pipeline runs that completed with SUCCESS.
+        run_rows = await self._fetch(
+            "SELECT id FROM pipeline_runs WHERE status = ? ORDER BY id DESC LIMIT ?",
+            (RunStatus.SUCCESS, limit),
+        )
+        if not run_rows:
+            return []
+        run_ids = [row["id"] for row in run_rows]
+        placeholders = ",".join("?" * len(run_ids))
+        task_rows = await self._fetch(
+            f"SELECT pipeline_run_id, task_id, duration_sec FROM task_runs"
+            f" WHERE pipeline_run_id IN ({placeholders})"
+            f" AND status = ? AND duration_sec IS NOT NULL",
+            (*run_ids, RunStatus.SUCCESS),
+        )
+        buckets: dict[int, dict[str, float]] = {}
+        for row in task_rows:
+            rid = row["pipeline_run_id"]
+            buckets.setdefault(rid, {})[row["task_id"]] = row["duration_sec"]
+        # Return in ascending (oldest-first) order.
+        return [buckets[rid] for rid in reversed(run_ids) if rid in buckets]
+
     async def save_forecast_snapshot(
         self,
         *,

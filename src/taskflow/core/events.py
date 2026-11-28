@@ -103,6 +103,8 @@ class SlaAtRisk(Event):
     preliminary: bool
     """The forecast rests on little history (low confidence). The alert is still
     sent, but marked, rather than suppressed."""
+    deadline_probability: float | None = None
+    """Monte Carlo probability of finishing before the deadline (None when MC is off)."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
