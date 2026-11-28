@@ -342,13 +342,6 @@ class Coordinator:
 
     def _plan_tick(self, task: TaskDefinition, previous: float | None) -> None:
         assert task.schedule is not None
-        if task.schedule.kind == "cron":
-            logger.warning(
-                "cron schedules are not supported yet; %r runs only when triggered",
-                task.id,
-                extra={"task_id": task.id},
-            )
-            return
         now_wall = self._clock.wall()
         tick = next_tick(task.schedule, after=now_wall, previous=previous)
         if tick is None:

@@ -5,15 +5,16 @@ Asia/Yekaterinburg"), so they are computed on the wall scale (UTC Unix seconds).
 coordinator converts the result to a monotonic deadline for the Scheduler at the last
 moment: ``clock.now() + (wall_target - clock.wall())``.
 
-Cron arrives in stage 4 together with its parser; until then ``next_tick`` refuses it.
 """
 
 from __future__ import annotations
 
 import math
 from datetime import datetime, time, timedelta
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
+from taskflow.core.cron import CronExpr, next_after, parse
 from taskflow.models import Schedule
 
 
@@ -27,6 +28,8 @@ def next_tick(schedule: Schedule, *, after: float, previous: float | None) -> fl
     * ``interval`` — the first tick is ``after + step``; later ones stay on the grid
       ``previous + k·step``. If the process fell behind by several steps (a long
       pause), the missed ticks are skipped rather than fired in a burst.
+    * ``cron`` — the next matching minute in the schedule's zone; like ``interval``,
+      ticks missed during a pause are skipped.
     """
     if schedule.kind == "once":
         if previous is not None:
@@ -39,7 +42,7 @@ def next_tick(schedule: Schedule, *, after: float, previous: float | None) -> fl
             return after + step
         steps = max(1, math.floor((after - previous) / step) + 1)
         return previous + steps * step
-    raise ValueError(f"{schedule.kind!r} schedules are not supported yet")
+    return next_after(_cron(schedule.value), after, schedule.timezone)
 
 
 def deadline_after(hhmm: str, timezone: str, start: float) -> float:
@@ -56,6 +59,12 @@ def deadline_after(hhmm: str, timezone: str, start: float) -> float:
     if due.timestamp() < start:
         due = datetime.combine(local_start.date() + timedelta(days=1), time(hour, minute), tz)
     return due.timestamp()
+
+
+@lru_cache(maxsize=256)
+def _cron(expr: str) -> CronExpr:
+    """Parsed once per distinct expression: every tick of a root re-plans the next one."""
+    return parse(expr)
 
 
 def _parse_moment(value: str, timezone: str) -> float:

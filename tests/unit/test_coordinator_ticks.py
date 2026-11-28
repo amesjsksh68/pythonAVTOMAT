@@ -106,18 +106,20 @@ async def test_once_fires_once_and_past_once_never() -> None:
     assert env.runner.started_tasks() == ["later"]
 
 
-async def test_cron_root_is_registered_but_not_ticking(caplog: pytest.LogCaptureFixture) -> None:
+async def test_cron_root_fires_at_its_next_match() -> None:
     env = make_env()
+    start = env.clock.wall()  # 2027-01-15T08:00:00Z, a Friday
+    assert iso(start) == "2027-01-15T08:00:00+00:00"
+    async with env.scheduler_running():
+        env.coordinator.add_task(define("daily", schedule={"kind": "cron", "value": "30 8 * * *"}))
+        assert env.coordinator.next_tick_at("daily") == start + 30 * 60
 
-    with caplog.at_level(logging.WARNING):
-        env.coordinator.add_task(define("daily", schedule={"kind": "cron", "value": "0 9 * * *"}))
+        await env.clock.advance(30 * 60 - 1)
+        assert env.runner.started == []
+        await env.clock.advance(1)
 
-    assert "daily" in env.registry
-    assert env.coordinator.next_tick_at("daily") is None
-    assert "not supported yet" in caplog.text
-    # It can still be started by hand.
-    record = await env.coordinator.start_pipeline("daily")
-    assert record.root_task == "daily"
+        assert env.runner.started_tasks() == ["daily"]
+        assert env.coordinator.next_tick_at("daily") == start + 30 * 60 + 86400
 
 
 async def test_run_gets_the_deadline_of_its_root() -> None:

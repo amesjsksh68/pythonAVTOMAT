@@ -125,6 +125,8 @@ def test_accepts_valid_schedules(kind: str, value: str) -> None:
         ("interval", "nan"),
         ("interval", "inf"),
         ("cron", "0 9 * *"),
+        ("cron", "0 25 * * *"),
+        ("cron", "0 0 30 2 *"),
         ("weekly", "1"),
     ],
 )
