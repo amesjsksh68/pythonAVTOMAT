@@ -102,6 +102,26 @@ class InMemoryRunRepository:
                     break
         return found
 
+    async def task_duration_history(self, limit: int = 50) -> dict[str, list[float]]:
+        buckets: dict[str, list[float]] = {}
+        for run in self._task_runs.values():
+            if run.status is RunStatus.SUCCESS and run.duration_sec is not None:
+                buckets.setdefault(run.task_id, []).append(run.duration_sec)
+        return {tid: durations[-limit:] for tid, durations in buckets.items()}
+
+    async def save_forecast_snapshot(
+        self,
+        *,
+        pipeline_run_id: int,
+        taken_at: float,
+        progress: float,
+        method: str,
+        strategy: str,
+        predicted_finish_at: float,
+    ) -> None:
+        # In-memory: snapshots are not stored (used only for accuracy measurement via SQLite).
+        pass
+
     def _new_task_run(
         self, pipeline_run_id: int, task_id: str, status: RunStatus, scheduled_at: float
     ) -> TaskRun:

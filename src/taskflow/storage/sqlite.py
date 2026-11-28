@@ -218,6 +218,36 @@ class SqliteStorage:
         )
         return _task_runs(rows)
 
+    async def task_duration_history(self, limit: int = 50) -> dict[str, list[float]]:
+        rows = await self._fetch(
+            "SELECT task_id, duration_sec FROM task_runs"
+            " WHERE status = ? AND duration_sec IS NOT NULL"
+            " ORDER BY task_id, finished_at ASC",
+            (RunStatus.SUCCESS,),
+        )
+        buckets: dict[str, list[float]] = {}
+        for row in rows:
+            buckets.setdefault(row["task_id"], []).append(row["duration_sec"])
+        return {tid: durations[-limit:] for tid, durations in buckets.items()}
+
+    async def save_forecast_snapshot(
+        self,
+        *,
+        pipeline_run_id: int,
+        taken_at: float,
+        progress: float,
+        method: str,
+        strategy: str,
+        predicted_finish_at: float,
+    ) -> None:
+        async with self._transaction() as conn:
+            await conn.execute(
+                "INSERT INTO forecast_snapshots"
+                " (pipeline_run_id, taken_at, progress, method, strategy, predicted_finish_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (pipeline_run_id, taken_at, progress, method, strategy, predicted_finish_at),
+            )
+
     # -- helpers ----------------------------------------------------------------------
 
     @property

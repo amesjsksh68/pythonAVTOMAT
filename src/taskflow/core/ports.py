@@ -95,6 +95,27 @@ class RunRepository(Protocol):
         """Task runs matching the filters, newest first."""
         ...
 
+    async def task_duration_history(self, limit: int = 50) -> dict[str, list[float]]:
+        """Last ``limit`` successful durations per task, oldest first.
+
+        Used at startup to warm up ``DurationEstimator`` without re-running tasks.
+        Only SUCCESS runs with a non-null ``duration_sec`` are included.
+        """
+        ...
+
+    async def save_forecast_snapshot(
+        self,
+        *,
+        pipeline_run_id: int,
+        taken_at: float,
+        progress: float,
+        method: str,
+        strategy: str,
+        predicted_finish_at: float,
+    ) -> None:
+        """Persist one forecast snapshot for accuracy measurement (PLAN.md 5.9.7)."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class StoredTask:
