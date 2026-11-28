@@ -14,15 +14,29 @@ SETTLE_ROUNDS = 20
 class FakeClock:
     """Manually driven clock: time moves only when a test calls ``advance``.
 
-    Makes time-dependent tests instant and deterministic.
+    Makes time-dependent tests instant and deterministic. Both scales move together:
+    ``wall() == wall_offset + now()``. The default offset (a date in 2027) keeps the
+    scales visibly different, so a test notices a monotonic value leaking where a
+    wall one belongs.
     """
 
-    def __init__(self, t: float = 0.0) -> None:
+    def __init__(self, t: float = 0.0, wall_offset: float = 1_800_000_000.0) -> None:
         self._now = t
+        self._wall_offset = wall_offset
         self._sleepers: list[tuple[float, asyncio.Future[None]]] = []
 
     def now(self) -> float:
         return self._now
+
+    def wall(self) -> float:
+        return self._wall_offset + self._now
+
+    def shift_wall(self, dt: float) -> None:
+        """Jump the wall clock by ``dt`` (either sign) without moving monotonic time.
+
+        Simulates an NTP correction or a manual clock change.
+        """
+        self._wall_offset += dt
 
     @property
     def sleepers(self) -> int:

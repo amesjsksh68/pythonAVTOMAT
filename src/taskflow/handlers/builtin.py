@@ -22,13 +22,32 @@ _rng = random.Random()
 
 
 class SleepParams(BaseModel):
-    seconds: float = Field(ge=0)
+    seconds: float = Field(ge=0, description="typical duration")
+    jitter: float = Field(
+        0.0, ge=0, le=1, description="relative noise: uniform in seconds * [1 - j, 1 + j]"
+    )
+    outlier_p: float = Field(0.0, ge=0, le=1, description="probability of an outlier run")
+    outlier_factor: float = Field(5.0, ge=1, description="an outlier lasts this many times longer")
+
+
+def sample_duration(params: SleepParams, rng: random.Random) -> float:
+    """Duration of one ``sleep`` run: noise around ``seconds`` plus rare outliers.
+
+    Gives the forecast something realistic to learn from: most runs close to typical,
+    a few far longer (a slow API, a cold cache). ``jitter <= 1`` keeps it >= 0.
+    With the defaults it is exactly ``seconds``, as before.
+    """
+    duration = params.seconds * rng.uniform(1 - params.jitter, 1 + params.jitter)
+    if rng.random() < params.outlier_p:
+        duration *= params.outlier_factor
+    return duration
 
 
 @handler("sleep", SleepParams)
 async def sleep(params: SleepParams) -> None:
-    """Wait ``seconds``. For demos and tests of timeouts and parallelism."""
-    await asyncio.sleep(params.seconds)
+    """Wait ``seconds`` (optionally randomised). For demos of timeouts, parallelism
+    and duration forecasts."""
+    await asyncio.sleep(sample_duration(params, _rng))
 
 
 class FlakyParams(BaseModel):

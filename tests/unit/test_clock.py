@@ -16,6 +16,13 @@ def test_real_clock_satisfies_clock_port() -> None:
     assert isinstance(clock.now(), float)
 
 
+def test_wall_is_unix_time() -> None:
+    clock = RealClock()
+    before = time.time()
+    wall = clock.wall()
+    assert before <= wall <= time.time()
+
+
 def test_now_is_monotonic() -> None:
     clock = RealClock()
     first = clock.now()

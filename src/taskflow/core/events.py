@@ -4,7 +4,10 @@ The core announces *what happened*; who reacts (coordinator, storage, forecaster
 notifier) is decided by subscriptions made in ``main.py``. The executor therefore
 knows nothing about Telegram, and a broken notifier cannot break scheduling.
 
-Times in events are core ``float`` seconds from the injected ``Clock``.
+Moments in events (``*_at``) are wall-clock UTC Unix seconds (``Clock.wall()``):
+events are what storage persists, and monotonic values mean nothing after a restart.
+Durations are measured separately on the monotonic clock (``Clock.now()``), so a
+wall-clock jump during a run cannot distort them.
 """
 
 from __future__ import annotations
@@ -44,10 +47,9 @@ class RunStarted(RunEvent):
 class RunSucceeded(RunEvent):
     started_at: float
     finished_at: float
-
-    @property
-    def duration(self) -> float:
-        return self.finished_at - self.started_at
+    duration: float
+    """Monotonic seconds. Not ``finished_at - started_at``: the wall clock may have
+    jumped in between."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -57,8 +59,18 @@ class RunFailed(RunEvent):
 
     started_at: float
     finished_at: float
+    duration: float
     error: str
     retryable: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunRetryScheduled(RunEvent):
+    """The coordinator decided to retry: ``attempt`` is the *upcoming* attempt, which
+    becomes ready at ``retry_at``. The forecaster needs this to know the task is
+    waiting for its backoff rather than failed or running."""
+
+    retry_at: float
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -75,6 +87,9 @@ class SlaAtRisk(Event):
     root_task: str
     late_by: float
     bottleneck: str
+    preliminary: bool
+    """The forecast rests on little history (low confidence). The alert is still
+    sent, but marked, rather than suppressed."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -1,6 +1,6 @@
-"""Executor: events, error classification, timeouts and the concurrency limit.
+"""Executor: events, time scales, error classification and timeouts.
 
-Event timestamps come from FakeClock. Timeouts use the event loop's real clock
+Event timestamps and durations come from FakeClock. Timeouts use the event loop's real clock
 (``asyncio.wait_for``), so those tests use timeouts of a few milliseconds.
 """
 
@@ -33,12 +33,12 @@ def job(handler: str = "work", run_id: int = 1, timeout: float = 5.0, **params: 
 
 
 def make(
-    handlers: dict[str, Handler], max_concurrent: int = 4, clock: FakeClock | None = None
+    handlers: dict[str, Handler], clock: FakeClock | None = None
 ) -> tuple[Executor, list[Event]]:
     bus = EventBus()
     events: list[Event] = []
     bus.subscribe(Event, events.append)
-    executor = Executor(handlers, bus, clock or FakeClock(), max_concurrent=max_concurrent)
+    executor = Executor(handlers, bus, clock or FakeClock())
     return executor, events
 
 
@@ -48,7 +48,7 @@ async def settle() -> None:
 
 
 async def test_success_publishes_started_then_succeeded_with_clock_times() -> None:
-    clock = FakeClock(t=100.0)
+    clock = FakeClock(t=100.0, wall_offset=1_000.0)
     received: list[dict[str, Any]] = []
 
     async def work(**params: Any) -> None:
@@ -61,11 +61,31 @@ async def test_success_publishes_started_then_succeeded_with_clock_times() -> No
 
     assert received == [{"x": 1}]
     ids: dict[str, Any] = {"run_id": 1, "pipeline_run_id": 100, "task_id": "task_1", "attempt": 1}
+    # Timestamps on the wall scale (offset 1000), not the monotonic one (100).
     assert events == [
-        RunStarted(**ids, started_at=100.0),
-        RunSucceeded(**ids, started_at=100.0, finished_at=103.0),
+        RunStarted(**ids, started_at=1_100.0),
+        RunSucceeded(**ids, started_at=1_100.0, finished_at=1_103.0, duration=3.0),
     ]
     assert outcome is events[-1]
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["succeeded", "failed"])
+async def test_duration_is_monotonic_when_wall_clock_jumps(fail: bool) -> None:
+    clock = FakeClock(t=0.0, wall_offset=1_000.0)
+
+    async def work(**params: Any) -> None:
+        await clock.advance(3.0)
+        clock.shift_wall(-3_600.0)  # NTP moved the wall clock back an hour mid-run
+        if fail:
+            raise TransientError("503")
+
+    executor, _ = make({"work": work}, clock=clock)
+
+    outcome = await executor.execute(job())
+
+    assert isinstance(outcome, RunFailed if fail else RunSucceeded)
+    assert outcome.duration == 3.0
+    assert (outcome.started_at, outcome.finished_at) == (1_000.0, 1_003.0 - 3_600.0)
 
 
 async def test_timeout_is_retryable() -> None:
@@ -80,7 +100,6 @@ async def test_timeout_is_retryable() -> None:
     assert outcome.retryable
     assert outcome.error == f"TimeoutError: timed out after {SHORT_TIMEOUT:g}s"
     assert events[-1] is outcome
-    assert executor.running == 0
 
 
 async def test_timeout_raised_by_handler_keeps_its_message() -> None:
@@ -159,66 +178,26 @@ async def test_unknown_handler_is_permanent() -> None:
     assert outcome.error == "PermanentError: unknown handler 'nope'"
 
 
-async def test_semaphore_limits_concurrency() -> None:
+async def test_submitted_jobs_all_start_at_once() -> None:
+    # No hidden limit: how many run at once is the dispatcher's decision, made
+    # before submit. A limit here would reorder jobs behind the dispatcher's back.
     gate = asyncio.Event()
-    active = 0
-    peak = 0
 
     async def work(**params: Any) -> None:
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
         await gate.wait()
-        active -= 1
 
-    executor, events = make({"work": work}, max_concurrent=3)
+    executor, events = make({"work": work})
     tasks = [executor.submit(job(run_id=i)) for i in range(10)]
     await settle()
 
-    assert (active, executor.running, executor.in_flight) == (3, 3, 10)
-    # Waiting jobs have not "started": RunStarted is published only with a slot.
-    assert sum(isinstance(e, RunStarted) for e in events) == 3
+    assert sum(isinstance(e, RunStarted) for e in events) == 10
+    assert executor.in_flight == 10
 
     gate.set()
     outcomes = await asyncio.gather(*tasks)
 
-    assert peak == 3
     assert all(isinstance(o, RunSucceeded) for o in outcomes)
-    assert (executor.running, executor.in_flight) == (0, 0)
-
-
-async def test_waiting_for_a_slot_does_not_count_towards_timeout() -> None:
-    gate = asyncio.Event()
-
-    async def blocker(**params: Any) -> None:
-        await gate.wait()
-
-    async def quick(**params: Any) -> None:
-        return None
-
-    executor, _ = make({"blocker": blocker, "quick": quick}, max_concurrent=1)
-    first = executor.submit(job("blocker", run_id=1))
-    second = executor.submit(job("quick", run_id=2, timeout=SHORT_TIMEOUT))
-
-    await asyncio.sleep(SHORT_TIMEOUT * 5)  # far longer than the second job's timeout
-    gate.set()
-
-    assert isinstance(await first, RunSucceeded)
-    assert isinstance(await second, RunSucceeded)
-
-
-async def test_slot_is_freed_before_outcome_subscribers_run() -> None:
-    async def quick(**params: Any) -> None:
-        return None
-
-    bus = EventBus()
-    executor = Executor({"quick": quick}, bus, FakeClock(), max_concurrent=1)
-    seen_running: list[int] = []
-    bus.subscribe(RunSucceeded, lambda e: seen_running.append(executor.running))
-
-    await executor.execute(job("quick"))
-
-    assert seen_running == [0]
+    assert executor.in_flight == 0
 
 
 async def test_cancellation_propagates_without_outcome() -> None:
@@ -228,14 +207,14 @@ async def test_cancellation_propagates_without_outcome() -> None:
     executor, events = make({"work": hang})
     task = executor.submit(job())
     await settle()
-    assert executor.running == 1
+    assert executor.in_flight == 1
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
     assert [type(e) for e in events] == [RunStarted]
-    assert (executor.running, executor.in_flight) == (0, 0)
+    assert executor.in_flight == 0
 
 
 async def test_crashed_task_is_logged(
@@ -257,11 +236,6 @@ async def test_crashed_task_is_logged(
 
     assert any("executor task crashed" in r.getMessage() for r in caplog.records)
     assert executor.in_flight == 0
-
-
-def test_max_concurrent_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="max_concurrent"):
-        Executor({}, EventBus(), FakeClock(), max_concurrent=0)
 
 
 async def test_runs_registered_builtin_handlers() -> None:
