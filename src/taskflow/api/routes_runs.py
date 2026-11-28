@@ -21,7 +21,11 @@ async def get_pipeline(run_id: int, core: CoreDep) -> dict[str, Any]:
     record = await core.repo.get_pipeline_run(run_id)
     if record is None:
         raise PipelineNotFound(run_id)
-    return pipeline_view(record, await core.repo.pipeline_task_runs(run_id))
+    return pipeline_view(
+        record,
+        await core.repo.pipeline_task_runs(run_id),
+        core.forecaster.get_forecast(run_id),
+    )
 
 
 @router.post("/pipelines/{run_id}/cancel", status_code=202)
