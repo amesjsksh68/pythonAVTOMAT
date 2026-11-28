@@ -26,10 +26,12 @@ from pydantic import (
     model_validator,
 )
 
+# The cron parser is pure (no imports of its own), so the model can use the same code
+# that will compute the ticks: an expression accepted here is one the scheduler can run.
+from taskflow.core.cron import parse as parse_cron
+
 HANDLERS_CONTEXT_KEY = "handlers"
 """Key of the validation context holding ``Mapping[str, HandlerInfo]``."""
-
-CRON_FIELDS = 5
 
 
 class RunStatus(StrEnum):
@@ -93,10 +95,10 @@ class Schedule(_Model):
             # float() accepts "nan" and "inf"; neither is a usable interval.
             if not (math.isfinite(seconds) and seconds > 0):
                 raise ValueError(f"'interval' must be a positive number, got {self.value!r}")
-        # Only the shape is checked for cron here; the real parser (stage 4) rejects
-        # bad fields and impossible dates such as "0 0 30 2 *".
-        elif len(self.value.split()) != CRON_FIELDS:
-            raise ValueError(f"cron needs {CRON_FIELDS} fields, got {self.value!r}")
+        else:
+            # CronError is a ValueError: bad fields and impossible dates such as
+            # "0 0 30 2 *" become a validation error (422) at registration.
+            parse_cron(self.value)
         return self
 
 

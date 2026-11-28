@@ -49,9 +49,15 @@ def test_naive_once_is_read_in_the_schedule_timezone() -> None:
     assert next_tick(once, after=0.0, previous=None) == ts("2027-01-15T09:00:00+05:00")
 
 
-def test_cron_is_refused_until_its_parser_exists() -> None:
-    with pytest.raises(ValueError, match="not supported"):
-        next_tick(Schedule(kind="cron", value="0 9 * * *"), after=0.0, previous=None)
+def test_cron_tick_is_the_next_match_in_the_schedule_zone() -> None:
+    daily = Schedule(kind="cron", value="0 9 * * *", timezone="Asia/Yekaterinburg")
+    after = ts("2027-01-15T09:00:00+05:00")
+
+    assert next_tick(daily, after=after, previous=None) == ts("2027-01-16T09:00:00+05:00")
+    # previous does not matter for cron: after a pause, missed ticks are skipped.
+    assert next_tick(daily, after=after + 3 * 86400, previous=after) == ts(
+        "2027-01-19T09:00:00+05:00"
+    )
 
 
 def test_deadline_later_today() -> None:
