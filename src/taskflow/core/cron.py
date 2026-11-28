@@ -8,13 +8,26 @@ Five fields, classic syntax::
 Each field accepts ``*``, ``5``, ``1,15,30``, ``10-20``, ``*/15``, ``10-30/5`` and is
 turned into a ``frozenset[int]`` once, at parse time. Matching a moment is then a few
 set lookups.
+
+The next fire time is found by *jumping* over fields from the largest to the smallest
+(month -> day -> hour -> minute), not by stepping minute by minute: a wrong month skips
+straight to the 1st of the next allowed month, a wrong hour to the next allowed hour.
+``0 0 29 2 *`` ("Feb 29th") is found in a few dozen steps, not ~2 million minutes.
+
+The search runs on the *naive local* time of the schedule's zone (what a person means
+by "09:00"), and only the result is converted to UTC with ``zoneinfo``.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 CRON_FIELDS = 5
+SEARCH_YEARS = 5
+"""How far ahead ``next_after`` looks before giving up."""
 
 
 class CronError(ValueError):
@@ -60,6 +73,104 @@ class CronExpr:
     weekdays: frozenset[int]
     day_any: bool
     weekday_any: bool
+
+    def day_matches(self, moment: datetime) -> bool:
+        """Whether the date of ``moment`` is allowed (month aside)."""
+        # Python's weekday() has Monday = 0; cron has Sunday = 0.
+        weekday_ok = (moment.weekday() + 1) % 7 in self.weekdays
+        day_ok = moment.day in self.days
+        if self.day_any or self.weekday_any:
+            # One side is "*" (always true), so AND gives the other side's answer.
+            return day_ok and weekday_ok
+        return day_ok or weekday_ok
+
+    def matches(self, moment: datetime) -> bool:
+        """Whether ``moment`` (naive local time) fires, seconds ignored."""
+        return (
+            moment.month in self.months
+            and self.day_matches(moment)
+            and moment.hour in self.hours
+            and moment.minute in self.minutes
+        )
+
+
+def next_after(expr: CronExpr, after: float, timezone: str) -> float | None:
+    """The first fire time strictly after ``after`` (wall seconds), or ``None``.
+
+    ``None`` only if nothing matches within ``SEARCH_YEARS`` — ``parse`` already
+    rejects expressions that can never fire, so in practice this always finds one.
+
+    DST, handled by ``zoneinfo`` when converting the local result:
+
+    * a local time that does not exist (02:30 on spring-forward night) maps to the
+      instant one offset later (03:30), so the run still happens that night;
+    * a local time that occurs twice (fall-back night) fires on its first
+      occurrence only (``fold=0``); the second one maps to an instant not after
+      ``after`` and the search moves on.
+
+    Complexity: each step either returns or moves a field to its next allowed value,
+    so it is O(months + days + hours + minutes) per year searched — a few hundred
+    steps at worst, typically a handful.
+    """
+    tz = ZoneInfo(timezone)
+    start = datetime.fromtimestamp(after, tz).replace(tzinfo=None, second=0, microsecond=0)
+    search_from = start + _MINUTE_STEP
+    while True:
+        candidate = _next_local(expr, search_from, start.year + SEARCH_YEARS)
+        if candidate is None:
+            return None
+        fire_at = candidate.replace(tzinfo=tz).timestamp()
+        if fire_at > after:
+            return fire_at
+        # Only on fall-back nights: ``after`` is in the repeated hour, and this local
+        # time's first occurrence is already behind us.
+        search_from = candidate + _MINUTE_STEP
+
+
+_MINUTE_STEP = timedelta(minutes=1)
+
+
+def _next_local(expr: CronExpr, t: datetime, last_year: int) -> datetime | None:
+    """The first naive local time ``>= t`` that matches, searching up to ``last_year``.
+
+    Each failed check moves ``t`` to the start of the next candidate unit of that
+    field and resets the smaller fields, then starts over from the month: a jump in
+    hours can cross midnight and change the day, so earlier checks must be redone.
+    """
+    while t.year <= last_year:
+        if t.month not in expr.months:
+            month = _next_value(expr.months, t.month + 1)
+            year = t.year if month is not None else t.year + 1
+            t = datetime(year, month or min(expr.months), 1)
+            continue
+        if not expr.day_matches(t):
+            t = datetime(t.year, t.month, t.day) + timedelta(days=1)
+            continue
+        if t.hour not in expr.hours:
+            hour = _next_value(expr.hours, t.hour + 1)
+            day_start = datetime(t.year, t.month, t.day)
+            t = day_start + (timedelta(hours=hour) if hour is not None else timedelta(days=1))
+            continue
+        if t.minute not in expr.minutes:
+            minute = _next_value(expr.minutes, t.minute + 1)
+            hour_start = t.replace(minute=0)
+            t = hour_start + (
+                timedelta(minutes=minute) if minute is not None else timedelta(hours=1)
+            )
+            continue
+        return t
+    return None
+
+
+def _next_value(allowed: frozenset[int], at_least: int) -> int | None:
+    """The smallest allowed value ``>= at_least``, or ``None`` if there is none.
+
+    Sorting a set of at most 60 values per call is cheap enough; caching sorted
+    tuples on ``CronExpr`` would save microseconds at the cost of a less obvious type.
+    """
+    ordered = sorted(allowed)
+    i = bisect_left(ordered, at_least)
+    return ordered[i] if i < len(ordered) else None
 
 
 def parse(expr: str) -> CronExpr:
