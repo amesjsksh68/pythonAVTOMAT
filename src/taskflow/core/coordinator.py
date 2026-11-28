@@ -73,6 +73,7 @@ from taskflow.core.events import (
     RunFailed,
     RunRetryScheduled,
     RunSucceeded,
+    TaskFailed,
 )
 from taskflow.core.executor import Job, Outcome
 from taskflow.core.policies import Priority, fifo
@@ -747,7 +748,17 @@ class Coordinator:
         )
         state.failed = True
         await self._repo.save_task_run(run)
-        await self._skip_descendants(state, outcome.task_id)
+        skipped = await self._skip_descendants(state, outcome.task_id)
+        await self._bus.publish(
+            TaskFailed(
+                run_id=run.id,
+                pipeline_run_id=state.run_id,
+                task_id=run.task_id,
+                attempt=run.attempt,
+                error=outcome.error,
+                skipped=tuple(skipped),
+            )
+        )
 
     async def _book_retry(self, state: PipelineState, outcome: RunFailed, delay: float) -> None:
         run = self._finish(
@@ -805,8 +816,8 @@ class Coordinator:
             state.done.add(task_id)
         return run
 
-    async def _skip_descendants(self, state: PipelineState, task_id: str) -> None:
-        """Mark every descendant of ``task_id`` that has no run yet SKIPPED.
+    async def _skip_descendants(self, state: PipelineState, task_id: str) -> list[str]:
+        """Mark every descendant of ``task_id`` that has no run yet SKIPPED; return them.
 
         A descendant can already have a run only if another failed parent skipped it
         first (C failed, then B, in the diamond): it is left as it is.
@@ -821,6 +832,7 @@ class Coordinator:
                 status=RunStatus.SKIPPED,
                 scheduled_at=now,
             )
+        return to_skip
 
     async def _cancel_waiting(self, state: PipelineState) -> None:
         """CANCELLED for every task that is not running and not finished yet.

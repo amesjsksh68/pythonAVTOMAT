@@ -74,6 +74,19 @@ class RunRetryScheduled(RunEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class TaskFailed(RunEvent):
+    """A task failed for good: no attempts left, or the error is not worth retrying.
+
+    ``RunFailed`` is about one attempt and may be followed by a retry; this one is the
+    coordinator's final verdict, the thing people get alerted about. ``skipped`` are
+    the descendants that will not run because of it.
+    """
+
+    error: str
+    skipped: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PipelineFinished(Event):
     pipeline_run_id: int
     root_task: str

@@ -14,7 +14,7 @@ import random
 import pytest
 
 from taskflow.core.errors import NotARoot, PipelineAlreadyRunning, TaskNotFound
-from taskflow.core.events import PipelineFinished
+from taskflow.core.events import PipelineFinished, TaskFailed
 from taskflow.models import RunStatus as S
 from taskflow.models import TaskDefinition
 from tests.coordinator_env import NO_RETRY, diamond, make_env, settle
@@ -337,3 +337,29 @@ async def test_crashing_attempt_is_logged(caplog: pytest.LogCaptureFixture) -> N
 
     assert "attempt task crashed" in caplog.text
     assert env.coordinator.busy == 0
+
+
+async def test_final_failure_is_announced_with_what_it_skipped() -> None:
+    env = make_env(*diamond(retry={"max_attempts": 2}))
+    await env.coordinator.start_pipeline("ta")
+    await settle()
+    env.runner.succeed("ta")
+    await settle()
+
+    env.runner.fail("tb", retryable=False, error="PermanentError: bad input")
+    await settle()
+
+    [failed] = [e for e in env.events if isinstance(e, TaskFailed)]
+    assert (failed.task_id, failed.attempt, failed.error) == ("tb", 1, "PermanentError: bad input")
+    assert failed.skipped == ("td",)
+
+
+async def test_retried_failure_is_not_announced_as_final() -> None:
+    env = make_env(*diamond(retry={"max_attempts": 2, "base_delay": 1, "max_delay": 1}))
+    await env.coordinator.start_pipeline("ta")
+    await settle()
+
+    env.runner.fail("ta")
+    await settle()
+
+    assert not any(isinstance(e, TaskFailed) for e in env.events)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from typing import Self
+
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from taskflow.core.coordinator import DEFAULT_MAX_ACTIVE_RUNS, DEFAULT_MAX_CONCURRENT
@@ -23,3 +25,12 @@ class Settings(BaseSettings):
     db_path: str = Field(
         "taskflow.db", description="SQLite file; ':memory:' for a throwaway database"
     )
+    # SecretStr: printed as '**********' in reprs, logs and tracebacks.
+    tg_token: SecretStr | None = Field(None, description="Telegram bot token; unset = console")
+    tg_chat_id: str | None = Field(None, description="Telegram chat for alerts")
+
+    @model_validator(mode="after")
+    def _token_needs_a_chat(self) -> Self:
+        if self.tg_token is not None and not self.tg_chat_id:
+            raise ValueError("TASKFLOW_TG_TOKEN is set but TASKFLOW_TG_CHAT_ID is not")
+        return self

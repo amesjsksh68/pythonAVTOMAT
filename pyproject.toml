@@ -58,6 +58,12 @@ select = [
     "RUF",
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Alert texts are Russian on purpose; RUF001 would flag every Cyrillic letter that looks
+# Latin. Kept on everywhere else, where such a letter is almost certainly a mistake.
+"src/taskflow/notify/alerts.py" = ["RUF001"]
+"tests/**/test_*alerts.py" = ["RUF001"]
+
 [tool.mypy]
 # Strict for the whole package: core/ is required to be strict by the plan,
 # and keeping adapters strict too costs little at this size.
