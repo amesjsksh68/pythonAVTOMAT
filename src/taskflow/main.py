@@ -21,6 +21,9 @@ from taskflow.core.clock import RealClock
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
+from taskflow.core.forecast.estimator import DurationEstimator
+from taskflow.core.forecast.forecaster import Forecaster
+from taskflow.core.policies import fifo
 from taskflow.core.ports import Clock, Notifier, RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
@@ -82,11 +85,35 @@ def build_core(
         max_concurrent=settings.max_concurrent,
         max_active_runs=settings.max_active_runs,
     )
+
+    estimator = DurationEstimator(
+        default_strategy=settings.forecast_strategy,  # type: ignore[arg-type]
+        alpha=settings.forecast_ewma_alpha,
+    )
+
+    def _get_pipeline_spec(run_id: int) -> object:
+        state = coordinator.active_pipeline(run_id)
+        return state.spec if state is not None else None
+
+    forecaster = Forecaster(
+        estimator=estimator,
+        repo=repo,
+        clock=clock,
+        workers=settings.max_concurrent,
+        priority=fifo,
+        get_pipeline_spec=_get_pipeline_spec,  # type: ignore[arg-type]
+        remaining_k=settings.forecast_remaining_k,
+        recovered_margin_sec=settings.forecast_recovered_margin_sec,
+        renotify_delta_sec=settings.forecast_renotify_delta_sec,
+    )
+    forecaster.subscribe(bus)
+
     return Core(
         registry=registry,
         coordinator=coordinator,
         scheduler=scheduler,
         repo=repo,
+        forecaster=forecaster,
         validation_context=validation_context(handlers),
         resources=tuple(resources),
     )
