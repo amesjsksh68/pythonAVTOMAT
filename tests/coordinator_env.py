@@ -14,7 +14,7 @@ from taskflow.core.events import Event, EventBus
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.models import RunStatus, TaskDefinition
-from taskflow.storage.memory import InMemoryRunRepository
+from taskflow.storage.memory import InMemoryRunRepository, InMemoryTaskRepository
 from tests.factories import define
 from tests.fakes import FakeClock, FakeRunner
 
@@ -26,6 +26,7 @@ SEED = 42
 class Env:
     registry: TaskRegistry
     repo: InMemoryRunRepository
+    tasks: InMemoryTaskRepository
     runner: FakeRunner
     clock: FakeClock
     scheduler: Scheduler
@@ -63,6 +64,7 @@ def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: i
         registry.add(task)
     clock = FakeClock()
     repo = InMemoryRunRepository()
+    tasks_repo = InMemoryTaskRepository()
     runner = FakeRunner(clock)
     bus = EventBus()
     coordinator: Coordinator
@@ -74,6 +76,7 @@ def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: i
     coordinator = Coordinator(
         registry=registry,
         repo=repo,
+        tasks=tasks_repo,
         runner=runner,
         timer=scheduler,
         bus=bus,
@@ -82,7 +85,7 @@ def make_env(*tasks: TaskDefinition, max_concurrent: int = 4, max_active_runs: i
         max_concurrent=max_concurrent,
         max_active_runs=max_active_runs,
     )
-    env = Env(registry, repo, runner, clock, scheduler, coordinator)
+    env = Env(registry, repo, tasks_repo, runner, clock, scheduler, coordinator)
     bus.subscribe(Event, env.events.append)
     return env
 

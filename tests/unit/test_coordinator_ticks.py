@@ -22,7 +22,7 @@ async def test_interval_root_fires_on_schedule_and_stays_on_the_grid() -> None:
     env = make_env()
     async with env.scheduler_running():
         start = env.clock.wall()
-        env.coordinator.add_task(define("tick", schedule=EVERY_10S))
+        await env.coordinator.add_task(define("tick", schedule=EVERY_10S))
         assert env.coordinator.next_tick_at("tick") == start + 10
 
         await env.clock.advance(9.9)
@@ -42,7 +42,7 @@ async def test_interval_root_fires_on_schedule_and_stays_on_the_grid() -> None:
 async def test_tick_during_an_active_run_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
     env = make_env()
     async with env.scheduler_running():
-        env.coordinator.add_task(define("tick", schedule=EVERY_10S))
+        await env.coordinator.add_task(define("tick", schedule=EVERY_10S))
         await env.clock.advance(10)
         with caplog.at_level(logging.INFO):
             await env.clock.advance(10)  # the first run is still going
@@ -59,15 +59,15 @@ async def test_tick_during_an_active_run_is_skipped(caplog: pytest.LogCaptureFix
 async def test_disable_enable_and_remove_replan_ticks() -> None:
     env = make_env()
     async with env.scheduler_running():
-        env.coordinator.add_task(define("tick", schedule=EVERY_10S, enabled=False))
+        await env.coordinator.add_task(define("tick", schedule=EVERY_10S, enabled=False))
         assert env.coordinator.next_tick_at("tick") is None
         await env.clock.advance(30)
         assert env.runner.started == []
 
-        env.coordinator.replace_task(define("tick", schedule=EVERY_10S))
+        await env.coordinator.replace_task(define("tick", schedule=EVERY_10S))
         assert env.coordinator.next_tick_at("tick") == env.clock.wall() + 10
 
-        env.coordinator.remove_task("tick")
+        await env.coordinator.remove_task("tick")
         assert env.coordinator.next_tick_at("tick") is None
         assert len(env.scheduler) == 0
         await env.clock.advance(30)
@@ -77,7 +77,7 @@ async def test_disable_enable_and_remove_replan_ticks() -> None:
 
 async def test_tick_of_a_task_disabled_after_booking_does_nothing() -> None:
     env = make_env()
-    env.coordinator.add_task(define("tick", schedule=EVERY_10S))
+    await env.coordinator.add_task(define("tick", schedule=EVERY_10S))
     # The definition changes between booking and firing without going through
     # replace_task (which would cancel the booked tick).
     env.registry.replace(define("tick", schedule=EVERY_10S, enabled=False))
@@ -92,8 +92,8 @@ async def test_once_fires_once_and_past_once_never() -> None:
     async with env.scheduler_running():
         future = {"kind": "once", "value": iso(env.clock.wall() + 5)}
         past = {"kind": "once", "value": iso(env.clock.wall() - 5)}
-        env.coordinator.add_task(define("later", schedule=future))
-        env.coordinator.add_task(define("earlier", schedule=past))
+        await env.coordinator.add_task(define("later", schedule=future))
+        await env.coordinator.add_task(define("earlier", schedule=past))
         assert env.coordinator.next_tick_at("earlier") is None
 
         await env.clock.advance(5)
@@ -111,7 +111,9 @@ async def test_cron_root_fires_at_its_next_match() -> None:
     start = env.clock.wall()  # 2027-01-15T08:00:00Z, a Friday
     assert iso(start) == "2027-01-15T08:00:00+00:00"
     async with env.scheduler_running():
-        env.coordinator.add_task(define("daily", schedule={"kind": "cron", "value": "30 8 * * *"}))
+        await env.coordinator.add_task(
+            define("daily", schedule={"kind": "cron", "value": "30 8 * * *"})
+        )
         assert env.coordinator.next_tick_at("daily") == start + 30 * 60
 
         await env.clock.advance(30 * 60 - 1)

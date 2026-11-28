@@ -56,6 +56,7 @@ import itertools
 import logging
 import random
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -73,7 +74,7 @@ from taskflow.core.events import (
 )
 from taskflow.core.executor import Job, Outcome
 from taskflow.core.policies import Priority, fifo
-from taskflow.core.ports import Clock, RunRepository
+from taskflow.core.ports import Clock, RunRepository, TaskRepository
 from taskflow.core.registry import PipelineSpec, TaskRegistry
 from taskflow.core.retry import backoff_delay, should_retry
 from taskflow.core.states import transition
@@ -188,6 +189,7 @@ class Coordinator:
         *,
         registry: TaskRegistry,
         repo: RunRepository,
+        tasks: TaskRepository,
         runner: JobRunner,
         timer: Timer,
         bus: EventBus,
@@ -201,6 +203,10 @@ class Coordinator:
             raise ValueError("max_concurrent and max_active_runs must be >= 1")
         self._registry = registry
         self._repo = repo
+        self._tasks = tasks
+        # Serialises task changes: each one is "change the registry, then persist, undo
+        # on failure", and an undo must not wipe out a change made in between.
+        self._task_lock = asyncio.Lock()
         self._runner = runner
         self._timer = timer
         self._bus = bus
@@ -238,20 +244,29 @@ class Coordinator:
         """State of a run that has not finished yet."""
         return self._pipelines.get(pipeline_run_id)
 
-    def add_task(self, task: TaskDefinition) -> None:
-        """Register ``task`` and book its first tick if it is a root."""
-        self._registry.add(task)
-        self._sync_ticks(task.id)
+    async def add_task(self, task: TaskDefinition) -> None:
+        """Register and persist ``task``; book its first tick if it is a root."""
+        await self._change_task(
+            task.id,
+            lambda: self._registry.add(task),
+            lambda: self._tasks.save_task(task, created_at=self._clock.wall()),
+        )
 
-    def replace_task(self, task: TaskDefinition) -> None:
-        """Replace a definition; its ticks are re-planned from now."""
-        self._registry.replace(task)
-        self._sync_ticks(task.id)
+    async def replace_task(self, task: TaskDefinition) -> None:
+        """Replace and persist a definition; its ticks are re-planned from now."""
+        await self._change_task(
+            task.id,
+            lambda: self._registry.replace(task),
+            lambda: self._tasks.save_task(task, created_at=self._clock.wall()),
+        )
 
-    def remove_task(self, task_id: str) -> None:
+    async def remove_task(self, task_id: str) -> None:
         """Delete a task and its booked tick. Active runs keep their snapshot."""
-        self._registry.remove(task_id)
-        self._sync_ticks(task_id)
+        await self._change_task(
+            task_id,
+            lambda: self._registry.remove(task_id),
+            lambda: self._tasks.delete_task(task_id),
+        )
 
     def next_tick_at(self, task_id: str) -> float | None:
         """Wall time of the booked tick of a root, if any."""
@@ -328,6 +343,26 @@ class Coordinator:
         for task in attempts:
             task.cancel()
         await asyncio.gather(*attempts, return_exceptions=True)
+
+    async def _change_task(
+        self, task_id: str, change: Callable[[], None], persist: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Validate in the registry first, then persist; undo the registry on failure.
+
+        The registry is the judge of validity (cycles, pipeline rule), so it goes first
+        and a refused change never reaches the database. If writing fails, the registry
+        returns to its snapshot, so memory and storage never disagree. Ticks follow only
+        a change that is both valid and stored.
+        """
+        async with self._task_lock:
+            before = self._registry.snapshot()
+            change()
+            try:
+                await persist()
+            except BaseException:
+                self._registry.restore(before)
+                raise
+            self._sync_ticks(task_id)
 
     # -- ticks ------------------------------------------------------------------------
 

@@ -50,6 +50,15 @@ class PipelineSpec:
     dag: Dag
 
 
+@dataclass(frozen=True, slots=True)
+class RegistrySnapshot:
+    """The whole state of a registry at one moment; see ``TaskRegistry.snapshot``."""
+
+    tasks: Mapping[str, TaskDefinition]
+    dag: Dag
+    root_of: Mapping[str, str]
+
+
 class TaskRegistry:
     """Task definitions and their graph. Reads O(1); every change O(V + E)."""
 
@@ -86,6 +95,17 @@ class TaskRegistry:
         """The root of the pipeline ``task_id`` belongs to (itself for a root)."""
         self.get(task_id)
         return self._root_of[task_id]
+
+    def snapshot(self) -> RegistrySnapshot:
+        """The current state, O(1): changes replace the dicts instead of mutating them,
+        so holding the references is a complete, immutable copy."""
+        return RegistrySnapshot(self._tasks, self._dag, self._root_of)
+
+    def restore(self, snapshot: RegistrySnapshot) -> None:
+        """Go back to ``snapshot`` (undo a change that could not be persisted)."""
+        self._tasks = dict(snapshot.tasks)
+        self._dag = snapshot.dag
+        self._root_of = dict(snapshot.root_of)
 
     def pipeline(self, root: str) -> PipelineSpec:
         """Snapshot of the pipeline started by ``root``.

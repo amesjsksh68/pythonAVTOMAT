@@ -20,12 +20,12 @@ from taskflow.core.clock import RealClock
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
-from taskflow.core.ports import Clock, RunRepository
+from taskflow.core.ports import Clock, RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
 from taskflow.handlers import builtin  # noqa: F401  (registers built-in handlers)
 from taskflow.handlers.registry import HANDLERS, HandlerSpec, validation_context
-from taskflow.storage.memory import InMemoryRunRepository
+from taskflow.storage.memory import InMemoryRunRepository, InMemoryTaskRepository
 
 
 def build_core(
@@ -33,12 +33,14 @@ def build_core(
     *,
     clock: Clock | None = None,
     repo: RunRepository | None = None,
+    tasks: TaskRepository | None = None,
     handlers: dict[str, HandlerSpec[Any]] | None = None,
 ) -> Core:
     """Assemble the core. Every argument has a production default; tests override."""
     settings = settings or Settings()
     clock = clock or RealClock()
     repo = repo or InMemoryRunRepository()
+    tasks = tasks or InMemoryTaskRepository()
     handlers = HANDLERS if handlers is None else handlers
     bus = EventBus()
     registry = TaskRegistry()
@@ -55,6 +57,7 @@ def build_core(
     coordinator = Coordinator(
         registry=registry,
         repo=repo,
+        tasks=tasks,
         runner=Executor(handlers, bus, clock),
         timer=scheduler,
         bus=bus,

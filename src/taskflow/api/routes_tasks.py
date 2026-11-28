@@ -25,7 +25,7 @@ Payload = Annotated[dict[str, Any], Body()]
 @router.post("", status_code=201)
 async def create_task(payload: Payload, core: CoreDep) -> dict[str, Any]:
     task = TaskDefinition.model_validate(payload, context=core.validation_context)
-    core.coordinator.add_task(task)
+    await core.coordinator.add_task(task)
     return task_view(task, core.coordinator)
 
 
@@ -48,13 +48,13 @@ async def update_task(task_id: str, payload: Payload, core: CoreDep) -> dict[str
         )
     merged = {**core.registry.get(task_id).model_dump(), **payload}
     task = TaskDefinition.model_validate(merged, context=core.validation_context)
-    core.coordinator.replace_task(task)
+    await core.coordinator.replace_task(task)
     return task_view(task, core.coordinator)
 
 
 @router.delete("/{task_id}", status_code=204)
 async def delete_task(task_id: str, core: CoreDep) -> None:
-    core.coordinator.remove_task(task_id)
+    await core.coordinator.remove_task(task_id)
 
 
 @router.post("/{task_id}/trigger", status_code=202)

@@ -1,6 +1,6 @@
-"""SQLite storage (aiosqlite): the durable ``RunRepository``.
+"""SQLite storage (aiosqlite): the durable ``RunRepository`` and ``TaskRepository``.
 
-Same interface and semantics as ``InMemoryRunRepository`` — the core cannot tell them
+Same interface and semantics as the in-memory repositories — the core cannot tell them
 apart, and the repository contract tests run against both.
 
 One connection per process. aiosqlite runs it on a dedicated thread and executes
@@ -20,14 +20,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any, Self
 
 import aiosqlite
 
-from taskflow.models import PipelineRun, RunStatus, TaskRun
+from taskflow.core.ports import StoredTask
+from taskflow.models import PipelineRun, RunStatus, TaskDefinition, TaskRun
 
 _PIPELINE_COLUMNS = "id, root_task, status, started_at, finished_at, deadline_at"
 _TASK_RUN_COLUMNS = (
@@ -42,13 +43,20 @@ def schema_sql() -> str:
 
 
 class SqliteStorage:
-    """Durable storage of runs. ``start()`` opens and migrates, ``stop()`` closes.
+    """Durable storage of tasks and runs. ``start()`` opens and migrates, ``stop()`` closes.
 
     Also an async context manager: ``async with SqliteStorage(path) as storage: ...``.
+
+    ``validation_context`` is the handler registry context (see ``TaskDefinition``):
+    stored definitions are validated again when loaded, so a definition whose handler
+    disappeared in a new deploy fails loudly at startup instead of at its first run.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, validation_context: Mapping[str, object] | None = None
+    ) -> None:
         self._path = str(path)
+        self._validation_context = validation_context
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
 
@@ -74,6 +82,35 @@ class SqliteStorage:
 
     async def __aexit__(self, *exc_info: object) -> None:
         await self.stop()
+
+    # -- TaskRepository ---------------------------------------------------------------
+
+    async def list_tasks(self) -> list[StoredTask]:
+        rows = await self._fetch("SELECT definition, created_at FROM tasks ORDER BY id", ())
+        return [
+            StoredTask(
+                TaskDefinition.model_validate_json(
+                    row["definition"], context=self._validation_context
+                ),
+                row["created_at"],
+            )
+            for row in rows
+        ]
+
+    async def save_task(self, task: TaskDefinition, *, created_at: float) -> None:
+        # Upsert that leaves created_at alone on conflict. ``enabled`` duplicates a field
+        # of the JSON so it can be queried; the JSON stays the source of truth.
+        async with self._transaction() as conn:
+            await conn.execute(
+                "INSERT INTO tasks (id, definition, enabled, created_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (id) DO UPDATE"
+                " SET definition = excluded.definition, enabled = excluded.enabled",
+                (task.id, task.model_dump_json(), int(task.enabled), created_at),
+            )
+
+    async def delete_task(self, task_id: str) -> None:
+        async with self._transaction() as conn:
+            await conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
     # -- RunRepository ----------------------------------------------------------------
 
