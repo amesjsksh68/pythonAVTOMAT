@@ -1,4 +1,4 @@
-from taskflow.core.scheduler import Entry, Scheduler
+from taskflow.core.scheduler import DEFAULT_COMPACT_MIN_GARBAGE, Entry, Scheduler
 
 
 def drain(scheduler: Scheduler, now: float) -> list[str]:
@@ -101,3 +101,54 @@ def test_reschedule_to_earlier_time() -> None:
 
     assert drain(scheduler, now=5.0) == ["a"]
     assert drain(scheduler, now=30.0) == []
+
+
+def test_compaction_triggers_past_half_of_heap() -> None:
+    scheduler = Scheduler()
+    for i in range(200):
+        scheduler.schedule(f"k{i}", float(i))
+
+    # 100 dead of 200 is exactly half: not yet more than half, no compaction
+    for i in range(100):
+        scheduler.cancel(f"k{i}")
+    assert scheduler.heap_size == 200
+    assert scheduler.cancelled_count == 100
+
+    scheduler.cancel("k100")
+    assert scheduler.heap_size == 99
+    assert scheduler.cancelled_count == 0
+
+
+def test_no_compaction_below_absolute_floor() -> None:
+    scheduler = Scheduler()
+    for i in range(DEFAULT_COMPACT_MIN_GARBAGE + 1):
+        scheduler.schedule(f"k{i}", float(i))
+    # every entry dead (far more than half), but garbage == floor, not above it
+    for i in range(DEFAULT_COMPACT_MIN_GARBAGE):
+        scheduler.cancel(f"k{i}")
+    assert scheduler.cancelled_count == DEFAULT_COMPACT_MIN_GARBAGE
+
+
+def test_compaction_preserves_order_and_live_set() -> None:
+    scheduler = Scheduler(compact_min_garbage=4)
+    # interleave times so survivors are scattered across the heap array
+    for i in range(50):
+        scheduler.schedule(f"k{i}", float((i * 37) % 50))
+    cancelled = {f"k{i}" for i in range(50) if i % 5 != 0}
+    for key in cancelled:
+        scheduler.cancel(key)
+
+    assert scheduler.heap_size < 50  # compaction actually happened
+    survivors = [f"k{i}" for i in range(50) if i % 5 == 0]
+    expected = sorted(survivors, key=lambda k: (int(k[1:]) * 37) % 50)
+    assert drain(scheduler, now=100.0) == expected
+    assert len(scheduler) == 0
+
+
+def test_repeated_rescheduling_keeps_heap_bounded() -> None:
+    scheduler = Scheduler()
+    for i in range(10_000):
+        scheduler.schedule("hot", float(i))
+    # without compaction this would be 10 000 entries, one live
+    assert scheduler.heap_size <= 2 * DEFAULT_COMPACT_MIN_GARBAGE + 2
+    assert drain(scheduler, now=1e9) == ["hot"]
