@@ -34,3 +34,58 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.format]
+# PLAN.md code blocks are illustrative sketches, not code to format.
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "ASYNC",    # async pitfalls (blocking calls in coroutines etc.)
+    "PT",       # pytest style
+    "RUF",
+]
+
+[tool.mypy]
+# Strict for the whole package: core/ is required to be strict by the plan,
+# and keeping adapters strict too costs little at this size.
+strict = true
+python_version = "3.12"
+mypy_path = "src"
+files = ["src", "tests"]
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+# Tests stay type-checked but may omit annotations on test functions.
+module = ["tests.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# A forgotten await or a crashing background task must fail the test, not just warn.
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["taskflow"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", '^\s*\.\.\.$']
