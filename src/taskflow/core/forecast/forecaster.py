@@ -137,6 +137,11 @@ class Forecaster:
     ``on_bottom_levels`` is optional (stage 6): receives ``task_id -> bottom level``
     of a pipeline whenever its estimates may have changed; ``Lcpf.update`` in
     production when the ``lcpf`` policy is configured.
+
+    ``get_pipeline_deadline`` returns the deadline (wall seconds) of an active run, or
+    ``None`` if it has none; read once per run, next to the spec. In production it is
+    ``coordinator.active_pipeline(run_id).record.deadline_at``: the coordinator computes
+    the deadline when the run starts. Without it the SLA check never runs.
     """
 
     def __init__(
@@ -153,6 +158,7 @@ class Forecaster:
         renotify_delta_sec: float = 300.0,
         mc_engine: MonteCarloEngine | None = None,
         on_bottom_levels: Callable[[Mapping[str, float]], None] | None = None,
+        get_pipeline_deadline: Callable[[int], float | None] | None = None,
     ) -> None:
         self._estimator = estimator
         self._repo = repo
@@ -160,6 +166,7 @@ class Forecaster:
         self._workers = workers
         self._priority = priority
         self._get_spec = get_pipeline_spec
+        self._get_deadline = get_pipeline_deadline
         self._remaining_k = remaining_k
         self._recovered_margin_sec = recovered_margin_sec
         self._renotify_delta_sec = renotify_delta_sec
@@ -285,7 +292,8 @@ class Forecaster:
         # Register all tasks so the estimator knows handler/timeout for fallback.
         for task_id, task in spec.tasks.items():
             self._estimator.register_task(task_id, task.handler, task.timeout)
-        state = _RunState(run_id=pipeline_run_id, spec=spec, deadline=None)
+        deadline = self._get_deadline(pipeline_run_id) if self._get_deadline else None
+        state = _RunState(run_id=pipeline_run_id, spec=spec, deadline=deadline)
         self._run_states[pipeline_run_id] = state
         # Here, on the root's RunStarted: the bus delivers it before the root can
         # finish, so the levels are in place before any child becomes ready.
@@ -568,12 +576,6 @@ class Forecaster:
                     root_task=state.spec.root,
                 )
             )
-
-    def set_pipeline_deadline(self, pipeline_run_id: int, deadline: float | None) -> None:
-        """Set the deadline for SLA tracking (called after the run record is created)."""
-        state = self._run_states.get(pipeline_run_id)
-        if state is not None:
-            state.deadline = deadline
 
 
 # ---------------------------------------------------------------------------
