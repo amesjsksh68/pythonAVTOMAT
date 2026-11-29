@@ -93,6 +93,33 @@ def test_conditional_tail_values_correct() -> None:
     assert result == pytest.approx(25.0)
 
 
+def test_conditional_quantile_follows_q() -> None:
+    # elapsed=0: tails are the samples; their 0.9 quantile (Type 7) is 70 + 0.4 * 30.
+    assert conditional_remaining(0.0, _SAMPLES, q=0.9) == pytest.approx(70.0)
+
+
+def test_conditional_weighted_median_follows_the_heavy_samples() -> None:
+    # Three old runs of 10 s, two recent of 100 s; recency weights favour the recent.
+    samples = [10.0, 10.0, 10.0, 100.0, 100.0]
+    plain = conditional_remaining(0.0, samples)
+    weighted = conditional_remaining(0.0, samples, weights=[0.1, 0.1, 0.1, 1.0, 1.0])
+    assert plain == pytest.approx(10.0)
+    assert weighted == pytest.approx(100.0)
+
+
+def test_conditional_weights_only_count_survivors() -> None:
+    # The heavy short run has already been outlived, so it cannot pull the tail down.
+    weighted = conditional_remaining(
+        20.0, [10.0, 30.0, 40.0, 50.0], min_tail=3, weights=[100.0, 1.0, 1.0, 1.0]
+    )
+    assert weighted == pytest.approx(20.0)  # tails 10, 20, 30: weighted median 20
+
+
+def test_conditional_weights_must_match_samples() -> None:
+    with pytest.raises(ValueError, match="shorter"):
+        conditional_remaining(0.0, [1.0, 2.0, 3.0], weights=[1.0, 1.0])
+
+
 # ---------------------------------------------------------------------------
 # overrun_remaining / is_overrun
 # ---------------------------------------------------------------------------

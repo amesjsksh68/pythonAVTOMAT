@@ -11,7 +11,10 @@ Two approaches, compared by MAE in ``benchmarks/forecast_accuracy.py``:
     than ``elapsed``, return the median of their tails.  Returns ``None`` when
     fewer than ``min_tail`` samples qualify; the caller falls back to the
     heuristic.  Preserves the shape of the tail distribution, not just a
-    point estimate from the full window.
+    point estimate from the full window.  Follows the strategy: the median of
+    the tails for ``median``, their 0.9 quantile for ``p90``, and for ``ewma``
+    a median weighted by recency, so after a regime change the tails come from
+    the new runs as fast as the ewma estimate itself moves.
 
 ``overrun_remaining``
     For a task that has already run longer than every duration in its history:
@@ -41,21 +44,31 @@ def conditional_remaining(
     elapsed: float,
     samples: Sequence[float],
     min_tail: int = 3,
+    *,
+    q: float = 0.5,
+    weights: Sequence[float] | None = None,
 ) -> float | None:
     """Empirical conditional remaining time: E[T - t | T > t].
 
     Keeps only historical durations longer than ``elapsed`` (runs that
     "survived" past the current point), computes the leftover portion
-    ``d - elapsed`` for each, and returns the median of those tails.
+    ``d - elapsed`` for each, and returns the ``q`` quantile of those tails
+    (the median by default). With ``weights`` (one per sample, e.g. recency)
+    the quantile is weighted: a survivor counts in proportion to its weight.
 
     Returns ``None`` when fewer than ``min_tail`` samples qualify so the
     caller can fall back to ``heuristic_remaining``.  The minimum of 3
     prevents a noisy estimate from a single outlier.
     """
-    tails = sorted(d - elapsed for d in samples if d > elapsed)
-    if len(tails) < min_tail:
+    if weights is None:
+        tails = sorted(d - elapsed for d in samples if d > elapsed)
+        if len(tails) < min_tail:
+            return None
+        return _quantile(tails, q)
+    pairs = sorted((d - elapsed, w) for d, w in zip(samples, weights, strict=True) if d > elapsed)
+    if len(pairs) < min_tail:
         return None
-    return _quantile(tails, 0.5)
+    return _weighted_quantile(pairs, q)
 
 
 def overrun_remaining(elapsed: float, timeout: float) -> float:
@@ -75,9 +88,28 @@ def is_overrun(elapsed: float, samples: Sequence[float], estimate: float) -> boo
 
     With history: longer than its longest recorded run. Without (the estimate came
     from the handler pool or the timeout fallback): longer than the estimate.
+
+    The maximum, not a high quantile, on purpose: measured in
+    ``benchmarks/forecast_scenarios.py``, p95 reports a hang ~4 min earlier but
+    turns 2-5x more ordinary outliers into [SLOW] alerts and worsens the forecast
+    late in the run (README, "Прогноз на симулированном времени").
     """
     longest = max(samples) if samples else estimate
     return elapsed > longest
+
+
+def _weighted_quantile(sorted_pairs: Sequence[tuple[float, float]], q: float) -> float:
+    """The smallest value whose cumulative weight reaches ``q`` of the total.
+
+    Expects ``(value, weight)`` pairs sorted by value, weights >= 0, total > 0.
+    """
+    target = q * sum(w for _, w in sorted_pairs)
+    acc = 0.0
+    for value, w in sorted_pairs:
+        acc += w
+        if acc >= target:
+            return value
+    return sorted_pairs[-1][0]
 
 
 def _quantile(sorted_values: list[float], q: float) -> float:
