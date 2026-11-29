@@ -10,7 +10,11 @@ popped.
 
 The same ``priority`` function used by the real dispatcher must be passed here
 (PLAN.md 3.2.6).  Using a different ordering predicts a system that does not
-exist.
+exist.  Ties on the policy key are broken the same way as in the dispatcher's
+``ReadyItem`` too: by the order in which tasks became ready, never by name.
+With ``fifo`` the key is unique and ties never happen; with ``lcpf`` two tasks
+with equal bottom levels are common, and breaking that tie differently would
+make the simulator schedule another system again.
 """
 
 from __future__ import annotations
@@ -62,10 +66,17 @@ def simulate(
     left: dict[str, int] = {v: sum(1 for p in parents[v] if p not in finish) for v in pending}
 
     # Initially ready: pending tasks whose all parents have finished.
-    ready: list[tuple[float, str]] = []
+    # (priority key, readiness seq, task): seq is unique, so the task id is never
+    # compared and ties go to the task that became ready first, as in ReadyItem.
+    ready: list[tuple[float, int, str]] = []
+
+    def make_ready(v: str) -> None:
+        seq = next(ready_seq)
+        heapq.heappush(ready, (priority(v, seq), seq, v))
+
     for v in sorted(left):  # sorted for determinism
         if left[v] == 0:
-            heapq.heappush(ready, (priority(v, next(ready_seq)), v))
+            make_ready(v)
 
     busy = len(running_until)
     t = now
@@ -73,7 +84,7 @@ def simulate(
     while ready or events:
         # Fill all free slots before advancing the clock.
         while ready and busy < workers:
-            _, v = heapq.heappop(ready)
+            _, _, v = heapq.heappop(ready)
             heapq.heappush(events, (t + duration(v), next(event_seq), v))
             busy += 1
 
@@ -88,6 +99,6 @@ def simulate(
             if c in left:
                 left[c] -= 1
                 if left[c] == 0:
-                    heapq.heappush(ready, (priority(c, next(ready_seq)), c))
+                    make_ready(c)
 
     return SimulationResult(finish_at=t, finish_times=finish)
