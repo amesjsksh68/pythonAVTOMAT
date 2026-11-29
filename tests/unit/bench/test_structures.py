@@ -5,7 +5,14 @@ from __future__ import annotations
 import random
 
 import pytest
-from benchmarks.structures import FIRST_BATCH, QUEUES, TimerQueue, bench_queue
+from benchmarks.structures import (
+    CANCEL_VARIANTS,
+    FIRST_BATCH,
+    QUEUES,
+    TimerQueue,
+    bench_cancel,
+    bench_queue,
+)
 
 
 @pytest.mark.parametrize("cls", QUEUES, ids=lambda c: c.name)
@@ -35,3 +42,21 @@ def test_bench_queue_grows_batches_until_min_time():
 
     assert result.ops > FIRST_BATCH
     assert result.ops * result.us_per_op / 1e6 >= 0.01
+
+
+@pytest.mark.parametrize("variant", list(CANCEL_VARIANTS))
+def test_every_cancel_variant_drains_exactly_the_live_keys(variant: str):
+    result = bench_cancel(variant, n=200, rounds=3)
+
+    assert result.drained == 200  # dead entries are never handed out
+
+
+def test_compaction_bounds_the_heap_and_its_absence_does_not():
+    compact = bench_cancel("lazy+compact", n=500, rounds=6)
+    lazy = bench_cancel("lazy only", n=500, rounds=6)
+    eager = bench_cancel("eager", n=500, rounds=6)
+
+    assert eager.peak_heap == 500  # nothing dead is ever kept
+    # Garbage is rebuilt away as soon as it outnumbers the live entries.
+    assert 500 < compact.peak_heap <= 2 * 500
+    assert lazy.peak_heap == 500 * 7  # every reschedule leaves one dead entry behind

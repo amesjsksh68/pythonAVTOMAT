@@ -16,6 +16,19 @@ operation is one push of a random time plus one pop-min, so the size stays n. Th
 the scheduler's life: a tick fires, the next one of the same key is booked. The time
 per operation as a function of n shows the asymptotics directly.
 
+Second part, cancellation. Removing an arbitrary entry from a binary heap is O(n): find
+it, then restore heap order. ``Scheduler`` only flags it (lazy deletion) and rebuilds
+the heap once garbage passes half of it (compaction). Workload ("reschedule storm"): n
+keys, then every key is rescheduled ``RESCHEDULE_ROUNDS`` times to a random moment, then
+the heap is drained. Compared:
+
+- ``lazy+compact`` — the real ``Scheduler``;
+- ``lazy only``    — the same ``Scheduler`` with compaction switched off;
+- ``eager``        — ``list.remove`` + ``heapify`` on every cancel.
+
+Reported: total time and the peak physical heap size (dead entries included), which is
+what lazy deletion without compaction pays in memory.
+
 Usage::
 
     uv run python -m benchmarks.structures            # 10^3 .. 10^6, tables only
@@ -27,6 +40,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import heapq
+import itertools
 import random
 import sys
 import time
@@ -34,10 +48,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Protocol
 
 # Allow ``python -m benchmarks.structures`` from the repo root.
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from taskflow.core.clock import RealClock
+from taskflow.core.scheduler import DEFAULT_COMPACT_MIN_GARBAGE, Scheduler
 
 FULL_SIZES = (1_000, 10_000, 100_000, 1_000_000)
 QUICK_SIZES = (1_000, 10_000)
@@ -45,6 +62,13 @@ MIN_BATCH_SEC = 0.2
 """A measurement counts only once one batch of operations takes at least this long."""
 FIRST_BATCH = 16
 MAX_BATCH = 1 << 20
+
+LAZY_FULL_SIZES = (1_000, 10_000, 100_000)
+LAZY_QUICK_SIZES = (1_000, 10_000)
+RESCHEDULE_ROUNDS = 10
+EAGER_BUDGET = 20_000_000
+"""Eager deletion runs only while n * n * rounds stays below this: it is O(n) per cancel
+with Python-level comparisons, and at 10^4 keys it would take minutes."""
 
 
 class TimerQueue(ABC):
@@ -153,6 +177,128 @@ def run_queues(sizes: tuple[int, ...]) -> list[QueueResult]:
     return [bench_queue(cls, n) for n in sizes for cls in QUEUES]
 
 
+class Reschedulable(Protocol):
+    """What the cancellation benchmark needs; ``Scheduler`` already has all of it."""
+
+    @property
+    def heap_size(self) -> int: ...
+
+    def schedule(self, key: str, run_at: float) -> None: ...
+
+    def pop_due(self, now: float) -> str | None: ...
+
+
+class EagerHeap:
+    """A heap that removes a cancelled tick at once: O(n) find + O(n) ``heapify``."""
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[float, int, str]] = []
+        self._live: dict[str, tuple[float, int, str]] = {}
+        self._seq = itertools.count()
+
+    @property
+    def heap_size(self) -> int:
+        return len(self._heap)
+
+    def schedule(self, key: str, run_at: float) -> None:
+        old = self._live.pop(key, None)
+        if old is not None:
+            self._heap.remove(old)
+            heapq.heapify(self._heap)
+        item = (run_at, next(self._seq), key)
+        heapq.heappush(self._heap, item)
+        self._live[key] = item
+
+    def pop_due(self, now: float) -> str | None:
+        if not self._heap or self._heap[0][0] > now:
+            return None
+        _, _, key = heapq.heappop(self._heap)
+        del self._live[key]
+        return key
+
+
+async def _never_called(key: str) -> None:
+    """``on_due`` stub: the benchmark drains with ``pop_due``, the loop never runs."""
+
+
+def _scheduler(*, compaction: bool) -> Scheduler:
+    garbage = DEFAULT_COMPACT_MIN_GARBAGE if compaction else sys.maxsize
+    return Scheduler(RealClock(), _never_called, compact_min_garbage=garbage)
+
+
+CANCEL_VARIANTS: dict[str, Callable[[], Reschedulable]] = {
+    "lazy+compact": lambda: _scheduler(compaction=True),
+    "lazy only": lambda: _scheduler(compaction=False),
+    "eager": EagerHeap,
+}
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    variant: str
+    n: int
+    seconds: float
+    peak_heap: int
+    drained: int
+
+
+def bench_cancel(
+    variant: str, n: int, rounds: int = RESCHEDULE_ROUNDS, seed: int = 0
+) -> CancelResult:
+    """n keys, each rescheduled ``rounds`` times, then the whole heap drained.
+
+    Two passes over the same workload: a timed one, and an untimed one that reads the
+    heap size after every call. Reading it only between rounds would be cheaper but
+    wrong: compaction fires on the last cancel of a round (that is when garbage first
+    exceeds half the heap), so a between-rounds sample always sees a freshly rebuilt
+    heap and misses the ~2n peak just before it.
+    """
+    rng = random.Random(seed)
+    keys = [f"k{i}" for i in range(n)]
+    times = [[rng.random() for _ in keys] for _ in range(rounds + 1)]
+
+    queue = CANCEL_VARIANTS[variant]()
+    start = time.perf_counter()
+    for round_times in times:
+        for key, t in zip(keys, round_times, strict=True):
+            queue.schedule(key, t)
+    drained = 0
+    while queue.pop_due(float("inf")) is not None:
+        drained += 1
+    seconds = time.perf_counter() - start
+
+    queue = CANCEL_VARIANTS[variant]()
+    peak = 0
+    for round_times in times:
+        for key, t in zip(keys, round_times, strict=True):
+            queue.schedule(key, t)
+            peak = max(peak, queue.heap_size)
+    return CancelResult(variant, n, seconds, peak, drained)
+
+
+def run_cancels(sizes: tuple[int, ...]) -> list[CancelResult]:
+    return [
+        bench_cancel(variant, n)
+        for n in sizes
+        for variant in CANCEL_VARIANTS
+        if variant != "eager" or n * n * RESCHEDULE_ROUNDS <= EAGER_BUDGET
+    ]
+
+
+def cancel_table(results: list[CancelResult]) -> list[list[str]]:
+    by_n: dict[int, dict[str, CancelResult]] = {}
+    for r in results:
+        by_n.setdefault(r.n, {})[r.variant] = r
+    rows: list[list[str]] = []
+    for n in sorted(by_n):
+        cells = [f"{n:,}"]
+        for variant in CANCEL_VARIANTS:
+            cell = by_n[n].get(variant)
+            cells.append("n/a" if cell is None else f"{cell.seconds:.3f} s / {cell.peak_heap:,}")
+        rows.append(cells)
+    return rows
+
+
 def print_table(title: str, header: list[str], rows: list[list[str]]) -> None:
     print(f"\n{title}\n")
     print("| " + " | ".join(header) + " |")
@@ -189,7 +335,16 @@ def main(argv: list[str] | None = None) -> None:
             queue_table(results),
         )
 
+    def cancels() -> None:
+        results = run_cancels(LAZY_QUICK_SIZES if args.quick else LAZY_FULL_SIZES)
+        print_table(
+            f"reschedule storm ({RESCHEDULE_ROUNDS} rounds): total time / peak heap size",
+            ["n keys", *CANCEL_VARIANTS],
+            cancel_table(results),
+        )
+
     _timed("queues", queues)
+    _timed("cancellation", cancels)
 
 
 if __name__ == "__main__":
