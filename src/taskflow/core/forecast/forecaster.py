@@ -68,7 +68,7 @@ from taskflow.core.events import (
 )
 from taskflow.core.forecast.critical_path import bottom_levels, critical_path
 from taskflow.core.forecast.estimator import MIN_HISTORY, DurationEstimator
-from taskflow.core.forecast.montecarlo import MonteCarloEngine
+from taskflow.core.forecast.montecarlo import MonteCarloEngine, MonteCarloResult
 from taskflow.core.forecast.remaining import (
     conditional_remaining,
     heuristic_remaining,
@@ -496,28 +496,8 @@ class Forecaster:
         p90_at: float | None = None
         deadline_prob: float | None = None
 
-        if self._mc_engine is not None:
-            task_samples = {
-                tid: list(stats.samples())
-                for tid, stats in (
-                    (t, self._estimator.get_stats(t))
-                    for t in dag.children
-                    if t not in state.finished_at and t not in state.running_since
-                )
-                if stats is not None
-            }
-            mc = self._mc_engine.run(
-                dag.children,
-                dag.parents,
-                self._workers,
-                state.finished_at,
-                running_until,
-                task_samples=task_samples,
-                run_history=list(self._run_history),
-                priority=self._priority,
-                now=now_wall,
-                deadline=state.deadline,
-            )
+        mc = self._monte_carlo(state, running_until, now_wall, now_mono)
+        if mc is not None:
             p50_at = mc.p50_at
             p90_at = mc.p90_at
             deadline_prob = mc.deadline_probability
@@ -532,6 +512,40 @@ class Forecaster:
             p50_at=p50_at,
             p90_at=p90_at,
             deadline_probability=deadline_prob,
+        )
+
+    def _monte_carlo(
+        self,
+        state: _RunState,
+        running_until: dict[str, float],
+        now_wall: float,
+        now_mono: float,
+    ) -> MonteCarloResult | None:
+        """The Monte Carlo forecast for ``state``, or ``None`` when no engine is wired.
+
+        ``running_until`` (the point estimate) stays the fallback for running tasks
+        whose history is too short to sample their remaining time from.
+        """
+        if self._mc_engine is None:
+            return None
+        dag = state.spec.dag
+        task_samples = {
+            t: list(stats.samples())
+            for t in dag.children
+            if t not in state.finished_at and (stats := self._estimator.get_stats(t)) is not None
+        }
+        return self._mc_engine.run(
+            dag.children,
+            dag.parents,
+            self._workers,
+            state.finished_at,
+            running_until,
+            task_samples=task_samples,
+            run_history=list(self._run_history),
+            priority=self._priority,
+            now=now_wall,
+            deadline=state.deadline,
+            running_elapsed={t: now_mono - start for t, start in state.running_since.items()},
         )
 
     async def _maybe_save_snapshots(self, state: _RunState) -> None:
@@ -614,30 +628,13 @@ class Forecaster:
                         )
 
                 # Monte Carlo snapshots (not strategy-keyed; use p10/p50/p90 as strategy).
-                if self._mc_engine is not None:
-                    task_samples = {
-                        tid: list(stats.samples())
-                        for tid, stats in (
-                            (t, self._estimator.get_stats(t))
-                            for t in dag.children
-                            if t not in state.finished_at and t not in state.running_since
-                        )
-                        if stats is not None
-                    }
-                    mc = self._mc_engine.run(
-                        dag.children,
-                        dag.parents,
-                        self._workers,
-                        state.finished_at,
-                        self._compute_running_until(
-                            state, now_wall, now_mono, use_conditional=True
-                        ),
-                        task_samples=task_samples,
-                        run_history=list(self._run_history),
-                        priority=self._priority,
-                        now=now_wall,
-                        deadline=state.deadline,
-                    )
+                mc = self._monte_carlo(
+                    state,
+                    self._compute_running_until(state, now_wall, now_mono, use_conditional=True),
+                    now_wall,
+                    now_mono,
+                )
+                if mc is not None:
                     for quantile_label, predicted in (
                         ("p10", mc.p10_at),
                         ("p50", mc.p50_at),
