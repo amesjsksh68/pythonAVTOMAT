@@ -523,17 +523,26 @@ class Forecaster:
     ) -> MonteCarloResult | None:
         """The Monte Carlo forecast for ``state``, or ``None`` when no engine is wired.
 
+        Also ``None`` while any unfinished task has fewer than ``MIN_HISTORY`` runs of
+        its own: the engine would draw 0 s for a task without samples, and a
+        probability built on a guess reads as more certain than the point forecast,
+        which at least says it is preliminary. The fields stay empty until the
+        history is there, as with the engine off.
+
         ``running_until`` (the point estimate) stays the fallback for running tasks
         whose history is too short to sample their remaining time from.
         """
         if self._mc_engine is None:
             return None
         dag = state.spec.dag
-        task_samples = {
-            t: list(stats.samples())
-            for t in dag.children
-            if t not in state.finished_at and (stats := self._estimator.get_stats(t)) is not None
-        }
+        task_samples: dict[str, list[float]] = {}
+        for t in dag.children:
+            if t in state.finished_at:
+                continue
+            stats = self._estimator.get_stats(t)
+            if stats is None or len(stats.window) < MIN_HISTORY:
+                return None
+            task_samples[t] = list(stats.samples())
         return self._mc_engine.run(
             dag.children,
             dag.parents,

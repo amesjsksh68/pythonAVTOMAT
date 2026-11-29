@@ -23,6 +23,7 @@ from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
+from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.policies import Lcpf, Priority, fifo
 from taskflow.core.ports import Clock, Notifier, RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
@@ -115,6 +116,11 @@ def build_core(
         renotify_delta_sec=settings.forecast_renotify_delta_sec,
         recheck_interval_sec=settings.forecast_recheck_interval_sec,
         overrun_factor=settings.forecast_overrun_factor,
+        mc_engine=(
+            MonteCarloEngine(rng=random.Random(), n_trials=settings.forecast_mc_trials)
+            if settings.forecast_mc_trials > 0
+            else None
+        ),
         # The forecaster owns the duration estimates, so it keeps lcpf's levels fresh.
         on_bottom_levels=priority.update if isinstance(priority, Lcpf) else None,
     )

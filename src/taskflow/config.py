@@ -64,6 +64,13 @@ class Settings(BaseSettings):
         "many times its median duration",
     )
 
+    forecast_mc_trials: int = Field(
+        1000,
+        ge=0,
+        description="Monte Carlo trials per forecast for p50 / p90 and the probability of "
+        "meeting the deadline; 0 turns Monte Carlo off",
+    )
+
     @model_validator(mode="after")
     def _token_needs_a_chat(self) -> Self:
         if self.tg_token is not None and not self.tg_chat_id:

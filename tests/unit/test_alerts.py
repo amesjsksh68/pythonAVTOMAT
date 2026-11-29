@@ -69,6 +69,30 @@ def test_sla_at_risk_names_the_lag_and_the_bottleneck() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("probability", "fragment"),
+    [
+        (0.35, "(шанс успеть 35 %)"),
+        (0.0, "(шанс успеть 0 %)"),
+        (0.004, "(шанс успеть <1 %)"),
+        (0.996, "(шанс успеть >99 %)"),
+    ],
+)
+def test_sla_alert_carries_the_monte_carlo_chance(probability: float, fragment: str) -> None:
+    risk = SlaAtRisk(
+        pipeline_run_id=7,
+        root_task="fetch",
+        late_by=420,
+        bottleneck="report",
+        preliminary=False,
+        deadline_probability=probability,
+    )
+
+    assert format_alert(risk) == (
+        f"[SLA] Пайплайн fetch (#7) может опоздать на 7 мин {fragment}; узкое место: report"
+    )
+
+
 def test_preliminary_alert_is_marked_not_suppressed() -> None:
     risk = SlaAtRisk(
         pipeline_run_id=7, root_task="fetch", late_by=20, bottleneck="report", preliminary=True
