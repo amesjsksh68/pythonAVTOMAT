@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     )
     retry_seed: int | None = Field(
         None, description="seed for retry jitter; unset = different every start"
+    )
+    policy: Literal["fifo", "lcpf"] = Field(
+        "fifo",
+        description="which ready task gets a free slot first: fifo (readiness order) | "
+        "lcpf (longest remaining critical path); the forecast simulates the same one",
     )
     db_path: str = Field(
         "taskflow.db", description="SQLite file; ':memory:' for a throwaway database"

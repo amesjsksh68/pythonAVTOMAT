@@ -72,7 +72,3 @@ class Lcpf:
     def level(self, task_id: str) -> float | None:
         """The current bottom level of ``task_id``, or ``None`` if unknown."""
         return self._levels.get(task_id)
-
-
-POLICIES = ("fifo", "lcpf")
-"""Names accepted by configuration."""

@@ -23,7 +23,7 @@ from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
-from taskflow.core.policies import fifo
+from taskflow.core.policies import Lcpf, Priority, fifo
 from taskflow.core.ports import Clock, Notifier, RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
@@ -73,6 +73,8 @@ def build_core(
         await coordinator.on_due(key)
 
     scheduler = Scheduler(clock, on_due)
+    # One policy object for the dispatcher and the forecast simulator (rule 3.2.6).
+    priority: Priority = Lcpf() if settings.policy == "lcpf" else fifo
     coordinator = Coordinator(
         registry=registry,
         repo=repo,
@@ -82,6 +84,7 @@ def build_core(
         bus=bus,
         clock=clock,
         rng=random.Random(settings.retry_seed),
+        priority=priority,
         max_concurrent=settings.max_concurrent,
         max_active_runs=settings.max_active_runs,
     )
@@ -100,11 +103,13 @@ def build_core(
         repo=repo,
         clock=clock,
         workers=settings.max_concurrent,
-        priority=fifo,
+        priority=priority,
         get_pipeline_spec=_get_pipeline_spec,  # type: ignore[arg-type]
         remaining_k=settings.forecast_remaining_k,
         recovered_margin_sec=settings.forecast_recovered_margin_sec,
         renotify_delta_sec=settings.forecast_renotify_delta_sec,
+        # The forecaster owns the duration estimates, so it keeps lcpf's levels fresh.
+        on_bottom_levels=priority.update if isinstance(priority, Lcpf) else None,
     )
     forecaster.subscribe(bus)
 
