@@ -363,3 +363,25 @@ async def test_retried_failure_is_not_announced_as_final() -> None:
     await settle()
 
     assert not any(isinstance(e, TaskFailed) for e in env.events)
+
+
+async def test_siblings_ready_together_start_by_priority_not_push_order() -> None:
+    # One slot. When ta succeeds, tb, tc, td become ready together (pushed in sorted
+    # order). The policy prefers td, then tc: it must get to choose among all three,
+    # as the simulator does, instead of tb grabbing the slot as soon as it is pushed.
+    urgency = {"ta": 0.0, "tb": 3.0, "tc": 2.0, "td": 1.0}
+    env = make_env(
+        define("ta", root=True),
+        *(define(t, ["ta"]) for t in ["tb", "tc", "td"]),
+        max_concurrent=1,
+        priority=lambda task, seq: urgency[task],
+    )
+    await env.coordinator.start_pipeline("ta")
+    await settle()
+
+    for task in ["ta", "td", "tc", "tb"]:
+        env.runner.succeed(task)
+        await settle()
+        env.assert_work_conserving()
+
+    assert env.runner.started_tasks() == ["ta", "td", "tc", "tb"]
