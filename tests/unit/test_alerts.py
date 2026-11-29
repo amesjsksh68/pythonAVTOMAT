@@ -14,6 +14,7 @@ from taskflow.core.events import (
     SlaAtRisk,
     SlaRecovered,
     TaskFailed,
+    TaskOverrun,
 )
 from taskflow.models import RunStatus
 from taskflow.notify.alerts import PRELIMINARY, Alerts, format_alert
@@ -78,6 +79,40 @@ def test_preliminary_alert_is_marked_not_suppressed() -> None:
     assert text is not None
     assert text.endswith(PRELIMINARY)
     assert "1 мин" in text  # under a minute still reads as a minute, not "0 мин"
+
+
+def overrun(elapsed: float, typical: float) -> TaskOverrun:
+    return TaskOverrun(
+        pipeline_run_id=7, root_task="fetch", task_id="load", elapsed=elapsed, typical=typical
+    )
+
+
+def test_overrun_names_the_task_how_long_and_how_much_longer() -> None:
+    assert format_alert(overrun(900, 60)) == (
+        "[SLOW] Задача load идёт уже 15 мин, в 15 раз дольше обычного (обычно 60 с); "
+        "пайплайн fetch (#7)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "typical", "fragment"),
+    [
+        (30, 10, "идёт уже 30 с, в 3 раза дольше обычного (обычно 10 с)"),
+        (3 * 3600, 3600, "идёт уже 3 ч, в 3 раза дольше обычного (обычно 1 ч)"),
+        (5400, 1200, "идёт уже 1 ч 30 мин, в 4 раза дольше обычного (обычно 20 мин)"),
+        (130, 10, "в 13 раз"),  # 12-14 take "раз", not "раза"
+        (220, 10, "в 22 раза"),
+        (59, 20, "в 2 раза"),  # 2.95 rounds down: the slowdown is never overstated
+    ],
+)
+def test_overrun_durations_and_plural(elapsed: float, typical: float, fragment: str) -> None:
+    assert fragment in (format_alert(overrun(elapsed, typical)) or "")
+
+
+def test_overrun_of_a_near_instant_task_has_no_ratio() -> None:
+    text = format_alert(overrun(120, 0.01))
+
+    assert text == ("[SLOW] Задача load идёт уже 2 мин, обычно меньше секунды; пайплайн fetch (#7)")
 
 
 def test_recovery_and_pipeline_end() -> None:

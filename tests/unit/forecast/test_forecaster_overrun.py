@@ -1,5 +1,6 @@
 """A task that hangs far past its history moves the forecast later, and the periodic
 re-check turns that into an SLA alert before the deadline, not after the task ends.
+The re-check also reports the hang itself (``TaskOverrun``), deadline or not.
 
 Scenario: ``fetch -> load``. ``load`` ran ten times for about a minute; now it hangs.
 The deadline is 30 minutes after the start. Time is a FakeClock, so the "hour" is free.
@@ -14,6 +15,7 @@ from taskflow.core.events import (
     RunStarted,
     RunSucceeded,
     SlaAtRisk,
+    TaskOverrun,
 )
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
@@ -45,13 +47,22 @@ def spec(load_timeout: float) -> PipelineSpec:
 class Env:
     """A forecaster with history, a deadline and a bus that collects SLA alerts."""
 
-    def __init__(self, *, load_timeout: float = 7200.0, recheck: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        load_timeout: float = 7200.0,
+        recheck: float | None = None,
+        load_history: list[float] = LOAD_HISTORY,
+        deadline_after: float | None = DEADLINE_AFTER,
+    ) -> None:
         self.clock = FakeClock()
         self.start_wall = self.clock.wall()
         estimator = DurationEstimator()
-        for d in LOAD_HISTORY:
-            estimator.add_duration("load", d)
+        for _ in range(10):
             estimator.add_duration("fetch", FETCH_SEC)
+        for d in load_history:
+            estimator.add_duration("load", d)
+        deadline = None if deadline_after is None else self.start_wall + deadline_after
         pipeline = spec(load_timeout)
         self.forecaster = Forecaster(
             estimator=estimator,
@@ -60,13 +71,15 @@ class Env:
             workers=2,
             priority=fifo,
             get_pipeline_spec=lambda run_id: pipeline,
-            get_pipeline_deadline=lambda run_id: self.start_wall + DEADLINE_AFTER,
+            get_pipeline_deadline=lambda run_id: deadline,
             recheck_interval_sec=recheck,
         )
         self.bus = EventBus()
         self.forecaster.subscribe(self.bus)
         self.alerts: list[tuple[float, SlaAtRisk]] = []
         self.bus.subscribe(SlaAtRisk, lambda e: self.alerts.append((self.clock.now(), e)))
+        self.overruns: list[tuple[float, TaskOverrun]] = []
+        self.bus.subscribe(TaskOverrun, lambda e: self.overruns.append((self.clock.now(), e)))
 
     async def start_load(self) -> None:
         """fetch runs its usual 5 s and succeeds; load starts at t = 5 s and never ends."""
@@ -84,6 +97,11 @@ class Env:
             )
         )
         await self.bus.publish(started("load", self.clock.wall()))
+
+    async def recheck_every_minute(self, minutes: int) -> None:
+        for _ in range(minutes):
+            await self.clock.advance(60.0)
+            await self.forecaster.recheck()
 
     def finish_at(self) -> float:
         forecast = self.forecaster.get_forecast(RUN)
@@ -200,3 +218,67 @@ async def test_without_an_interval_start_launches_nothing() -> None:
     await env.clock.advance(0)
     assert env.clock.sleepers == 0
     await env.forecaster.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaskOverrun: the hang itself, reported once per attempt
+# ---------------------------------------------------------------------------
+
+
+async def test_overrun_is_reported_once_at_three_medians() -> None:
+    # load: median 60 s, longest 65 s. Past 65 s is not enough (120 s at t = 125 is
+    # silent); 3 x 60 = 180 s is, reached at the check at t = 185. Then no repeats.
+    env = Env()
+    await env.start_load()
+
+    await env.recheck_every_minute(60)
+
+    assert [at for at, _ in env.overruns] == [185.0]
+    overrun = env.overruns[0][1]
+    assert (overrun.task_id, overrun.root_task, overrun.pipeline_run_id) == ("load", "fetch", RUN)
+    assert overrun.elapsed == 180.0
+    assert overrun.typical == 60.0
+
+
+async def test_overrun_does_not_need_a_deadline() -> None:
+    env = Env(deadline_after=None)
+    await env.start_load()
+
+    await env.recheck_every_minute(4)
+
+    assert [at for at, _ in env.overruns] == [185.0]
+    assert env.alerts == []  # no deadline, so no SLA alert
+
+
+async def test_a_new_attempt_can_be_reported_again() -> None:
+    env = Env()
+    await env.start_load()
+    await env.recheck_every_minute(3)
+    assert len(env.overruns) == 1
+
+    await env.bus.publish(started("load", env.clock.wall()))  # e.g. a retry after timeout
+    await env.recheck_every_minute(3)
+
+    assert [at for at, _ in env.overruns] == [185.0, 365.0]
+
+
+async def test_no_overrun_without_history_of_its_own() -> None:
+    # Four runs (below MIN_HISTORY): "usual" would be a guess, the alert noise.
+    env = Env(load_history=LOAD_HISTORY[:4])
+    await env.start_load()
+
+    await env.recheck_every_minute(60)
+
+    assert env.overruns == []
+
+
+async def test_a_heavy_tail_inside_the_history_is_not_an_overrun() -> None:
+    # Median 60 s, but load once took 600 s: 300 s (5 medians) is slow, not unheard of.
+    env = Env(load_history=[*LOAD_HISTORY, 600.0])
+    await env.start_load()
+
+    await env.recheck_every_minute(5)
+    assert env.overruns == []
+
+    await env.recheck_every_minute(6)  # now 660 s: past the longest run as well
+    assert [at for at, _ in env.overruns] == [665.0]

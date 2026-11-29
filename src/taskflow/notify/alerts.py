@@ -7,8 +7,8 @@ talked to Telegram inline would make the coordinator wait for the network. Inste
 separate worker task sends from the queue. A slow or broken ``Notifier`` therefore
 costs the core nothing: at worst messages pile up (bounded) and are dropped.
 
-Only what someone must act on is sent: a task that failed for good, SLA risk and
-recovery, and the end of a pipeline.
+Only what someone must act on is sent: a task that failed for good, a task running far
+longer than usual, SLA risk and recovery, and the end of a pipeline.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from taskflow.core.events import (
     SlaAtRisk,
     SlaRecovered,
     TaskFailed,
+    TaskOverrun,
 )
 from taskflow.core.ports import Notifier
 from taskflow.models import RunStatus
@@ -51,6 +52,12 @@ def format_alert(event: Event) -> str | None:
             f"на {_minutes(event.late_by)}; узкое место: {event.bottleneck}"
         )
         return f"{text} {PRELIMINARY}" if event.preliminary else text
+    if isinstance(event, TaskOverrun):
+        return (
+            f"[SLOW] Задача {event.task_id} идёт уже {_duration(event.elapsed)}"
+            f"{_how_much_longer(event.elapsed, event.typical)}; "
+            f"пайплайн {event.root_task} (#{event.pipeline_run_id})"
+        )
     if isinstance(event, SlaRecovered):
         return (
             f"[SLA] Пайплайн {event.root_task} (#{event.pipeline_run_id}) снова успевает к дедлайну"
@@ -68,6 +75,29 @@ def format_alert(event: Event) -> str | None:
 def _minutes(seconds: float) -> str:
     minutes = max(1, round(seconds / 60))
     return f"{minutes} мин"
+
+
+def _duration(seconds: float) -> str:
+    """Seconds under 1.5 min, then minutes, then hours and minutes."""
+    if seconds < 90:
+        return f"{max(1, round(seconds))} с"
+    if seconds < 3600:
+        return _minutes(seconds)
+    hours, rest = divmod(round(seconds / 60), 60)
+    return f"{hours} ч {rest} мин" if rest else f"{hours} ч"
+
+
+def _how_much_longer(elapsed: float, typical: float) -> str:
+    """', в 15 раз дольше обычного (обычно 1 мин)'; no ratio for a near-instant task."""
+    if typical < 1:
+        return ", обычно меньше секунды"
+    n = int(elapsed // typical)  # rounded down: never overstate the slowdown
+    return f", в {n} {_times(n)} дольше обычного (обычно {_duration(typical)})"
+
+
+def _times(n: int) -> str:
+    """Russian plural of "раз" after a number: 2-4 раза, otherwise раз (12-14 раз)."""
+    return "раза" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "раз"
 
 
 class Alerts:

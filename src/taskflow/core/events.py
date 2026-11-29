@@ -113,6 +113,22 @@ class SlaRecovered(Event):
     root_task: str
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskOverrun(Event):
+    """A running task has gone far past its usual duration (published once per attempt).
+
+    Independent of any deadline: a hang is worth knowing about on its own.
+    """
+
+    pipeline_run_id: int
+    root_task: str
+    task_id: str
+    elapsed: float
+    """Seconds the current attempt has been running."""
+    typical: float
+    """Median of the task's recorded durations, seconds."""
+
+
 E = TypeVar("E", bound=Event)
 Subscriber = Callable[[E], Awaitable[None] | None]
 

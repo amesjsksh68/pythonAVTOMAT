@@ -36,6 +36,10 @@ the deadline. With ``recheck_interval_sec`` set, ``start`` launches a loop that
 re-forecasts every active run and checks its SLA at that interval. Together with
 ``overrun_remaining`` (a hanging task moves the forecast later) the alert fires while
 there is still time to act. ``recheck`` is public so tests can drive it directly.
+
+The re-check also publishes ``TaskOverrun`` (once per attempt) for a running task that
+has outrun its whole history and its median by ``overrun_factor``: a hang worth
+knowing about whether or not the run has a deadline.
 """
 
 from __future__ import annotations
@@ -58,9 +62,10 @@ from taskflow.core.events import (
     RunSucceeded,
     SlaAtRisk,
     SlaRecovered,
+    TaskOverrun,
 )
 from taskflow.core.forecast.critical_path import bottom_levels, critical_path
-from taskflow.core.forecast.estimator import DurationEstimator
+from taskflow.core.forecast.estimator import MIN_HISTORY, DurationEstimator
 from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.forecast.remaining import (
     conditional_remaining,
@@ -121,6 +126,8 @@ class _RunState:
     finished_at: dict[str, float] = field(default_factory=dict)
     running_since: dict[str, float] = field(default_factory=dict)
     saved_milestones: set[float] = field(default_factory=set)
+    overrun_alerted: set[str] = field(default_factory=set)
+    """Running tasks already reported as overrun; cleared when the attempt ends."""
 
     @property
     def total_tasks(self) -> int:
@@ -158,6 +165,9 @@ class Forecaster:
     ``coordinator.active_pipeline(run_id).record.deadline_at``: the coordinator computes
     the deadline when the run starts. Without it the SLA check never runs.
 
+    ``overrun_factor``: how many medians a running task must exceed (besides its
+    longest recorded run) before the re-check reports it as ``TaskOverrun``.
+
     ``recheck_interval_sec`` turns on the periodic re-check (``start`` / ``stop``, so
     the forecaster is a ``Lifecycle``); ``None`` keeps the forecast purely event-driven.
     """
@@ -178,6 +188,7 @@ class Forecaster:
         on_bottom_levels: Callable[[Mapping[str, float]], None] | None = None,
         get_pipeline_deadline: Callable[[int], float | None] | None = None,
         recheck_interval_sec: float | None = None,
+        overrun_factor: float = 3.0,
     ) -> None:
         self._estimator = estimator
         self._repo = repo
@@ -200,6 +211,7 @@ class Forecaster:
         self._run_history: deque[dict[str, float]] = deque(maxlen=_RUN_HISTORY_SIZE)
         self._bus: EventBus | None = None
         self._recheck_interval = recheck_interval_sec
+        self._overrun_factor = overrun_factor
         self._recheck_stop = asyncio.Event()
         self._recheck_task: asyncio.Task[None] | None = None
 
@@ -247,6 +259,7 @@ class Forecaster:
                 continue
             self._recalculate(state)
             await self._check_sla(state)
+            await self._check_overruns(state)
 
     async def _recheck_forever(self, interval: float) -> None:
         while True:
@@ -284,6 +297,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since[event.task_id] = self._clock.now()
+            state.overrun_alerted.discard(event.task_id)  # a new attempt may alert again
             self._recalculate(state)
         except Exception:
             logger.exception(
@@ -296,6 +310,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
+            state.overrun_alerted.discard(event.task_id)
             state.finished_at[event.task_id] = event.finished_at
             # Only SUCCESS durations feed the estimator.
             self._estimator.add_duration(event.task_id, event.duration)
@@ -318,6 +333,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
+            state.overrun_alerted.discard(event.task_id)
             self._recalculate(state)
         except Exception:
             logger.exception("forecast: _on_failed failed", extra={"run_id": event.pipeline_run_id})
@@ -329,6 +345,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
+            state.overrun_alerted.discard(event.task_id)
             self._recalculate(state)
         except Exception:
             logger.exception(
@@ -644,6 +661,39 @@ class Forecaster:
                 SlaRecovered(
                     pipeline_run_id=state.run_id,
                     root_task=state.spec.root,
+                )
+            )
+
+    async def _check_overruns(self, state: _RunState) -> None:
+        """Publish ``TaskOverrun`` for running tasks far past their usual duration.
+
+        Two conditions, both needed: longer than every recorded run (a task with a
+        naturally heavy tail does not alert on its ordinary slow runs) and at least
+        ``overrun_factor`` medians (a task a hair past its maximum is not a hang).
+        Only tasks with ``MIN_HISTORY`` runs of their own: without history "usual"
+        is a guess, and the alert would fire on every cold start.
+        """
+        if self._bus is None:
+            return
+        now = self._clock.now()
+        for task_id, mono_start in list(state.running_since.items()):
+            if task_id in state.overrun_alerted:
+                continue
+            stats = self._estimator.get_stats(task_id)
+            if stats is None or len(stats.window) < MIN_HISTORY:
+                continue
+            elapsed = now - mono_start
+            typical = stats.median()
+            if elapsed <= max(stats.window) or elapsed < self._overrun_factor * typical:
+                continue
+            state.overrun_alerted.add(task_id)
+            await self._bus.publish(
+                TaskOverrun(
+                    pipeline_run_id=state.run_id,
+                    root_task=state.spec.root,
+                    task_id=task_id,
+                    elapsed=elapsed,
+                    typical=typical,
                 )
             )
 
