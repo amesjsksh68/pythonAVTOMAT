@@ -114,6 +114,7 @@ def build_core(
         recovered_margin_sec=settings.forecast_recovered_margin_sec,
         renotify_delta_sec=settings.forecast_renotify_delta_sec,
         recheck_interval_sec=settings.forecast_recheck_interval_sec,
+        overrun_factor=settings.forecast_overrun_factor,
         # The forecaster owns the duration estimates, so it keeps lcpf's levels fresh.
         on_bottom_levels=priority.update if isinstance(priority, Lcpf) else None,
     )

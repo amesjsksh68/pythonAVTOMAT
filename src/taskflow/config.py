@@ -57,6 +57,12 @@ class Settings(BaseSettings):
         description="SLA: re-forecast active runs this often, so a hanging task is noticed "
         "before it finishes",
     )
+    forecast_overrun_factor: float = Field(
+        3.0,
+        gt=1,
+        description="alert when a running task exceeds its longest recorded run and this "
+        "many times its median duration",
+    )
 
     @model_validator(mode="after")
     def _token_needs_a_chat(self) -> Self:
