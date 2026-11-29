@@ -2,28 +2,82 @@
   {
     "id": "fetch_rates",
     "handler": "flaky",
-    "params": {"p": 0.3, "seconds": 2},
+    "params": {"p": 0.2, "seconds": 8},
     "schedule": {"kind": "cron", "value": "0 9 * * *", "timezone": "Asia/Yekaterinburg"},
     "retry": {"max_attempts": 4, "base_delay": 2, "max_delay": 10},
     "timeout": 30,
     "deadline": "09:30"
   },
   {
-    "id": "compute_stats",
+    "id": "clean_usd",
     "handler": "sleep",
-    "params": {"seconds": 4, "jitter": 0.3},
+    "params": {"seconds": 12, "jitter": 0.3},
     "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "clean_eur",
+    "handler": "sleep",
+    "params": {"seconds": 15, "jitter": 0.3},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "clean_cny",
+    "handler": "sleep",
+    "params": {"seconds": 10, "jitter": 0.3},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "fetch_history",
+    "handler": "sleep",
+    "params": {"seconds": 18, "jitter": 0.4, "outlier_p": 0.1, "outlier_factor": 2.5},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "archive_raw",
+    "handler": "sleep",
+    "params": {"seconds": 9, "jitter": 0.2},
+    "depends_on": ["fetch_rates"]
+  },
+  {
+    "id": "stats_usd",
+    "handler": "sleep",
+    "params": {"seconds": 14, "jitter": 0.3},
+    "depends_on": ["clean_usd"]
+  },
+  {
+    "id": "stats_eur",
+    "handler": "sleep",
+    "params": {"seconds": 16, "jitter": 0.3},
+    "depends_on": ["clean_eur"]
+  },
+  {
+    "id": "stats_cny",
+    "handler": "sleep",
+    "params": {"seconds": 12, "jitter": 0.3},
+    "depends_on": ["clean_cny"]
+  },
+  {
+    "id": "build_trends",
+    "handler": "sleep",
+    "params": {"seconds": 22, "jitter": 0.3, "outlier_p": 0.1, "outlier_factor": 3},
+    "depends_on": ["fetch_history", "clean_usd", "clean_eur"]
+  },
+  {
+    "id": "build_charts",
+    "handler": "sleep",
+    "params": {"seconds": 15, "jitter": 0.3},
+    "depends_on": ["stats_usd", "stats_eur", "stats_cny"]
   },
   {
     "id": "build_report",
     "handler": "sleep",
-    "params": {"seconds": 6, "jitter": 0.3, "outlier_p": 0.1, "outlier_factor": 3},
-    "depends_on": ["fetch_rates"]
+    "params": {"seconds": 12, "jitter": 0.3, "outlier_p": 0.05, "outlier_factor": 3},
+    "depends_on": ["build_charts", "build_trends"]
   },
   {
     "id": "send_summary",
     "handler": "send_telegram",
     "params": {"text": "Курсы обновлены, сводка готова"},
-    "depends_on": ["compute_stats", "build_report"]
+    "depends_on": ["build_report", "archive_raw"]
   }
 ]

@@ -14,8 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from taskflow.api.app import create_app
+from taskflow.api.schemas import pipeline_view, to_iso
 from taskflow.config import Settings
+from taskflow.core.forecast.forecaster import PipelineForecast
 from taskflow.main import build_core
+from taskflow.models import PipelineRun, RunStatus, TaskRun
 from tests.integration.conftest import task_body
 
 POLL_TIMEOUT = 5.0
@@ -126,3 +129,33 @@ def test_monte_carlo_fields_follow_the_setting(db_path: Path, trials: int, has_m
     assert (forecast["p90_at"] is not None) is has_mc
     if has_mc:
         assert forecast["p50_at"] == forecast["p90_at"] == forecast["finish_at"]
+
+
+def test_pipeline_view_carries_the_per_task_forecast() -> None:
+    record = PipelineRun(id=1, root_task="ta", status=RunStatus.RUNNING, started_at=0.0)
+    runs = [
+        TaskRun(id=1, pipeline_run_id=1, task_id="ta", status=RunStatus.SUCCESS, scheduled_at=0.0),
+        TaskRun(id=2, pipeline_run_id=1, task_id="tb", status=RunStatus.RUNNING, scheduled_at=5.0),
+    ]
+    forecast = PipelineForecast(
+        finish_at=40.0,
+        cpm_finish_at=40.0,
+        critical_path=["ta", "tb", "td"],
+        bottleneck="tb",
+        confidence="high",
+        preliminary=False,
+        task_finish_at={"td": 40.0, "tb": 20.0},
+        task_start_at={"td": 20.0},
+    )
+
+    body = pipeline_view(record, runs, forecast)
+
+    rows = {t["task_id"]: t for t in body["tasks"]}
+    assert rows["ta"]["expected_finish_at"] is None  # finished: no forecast
+    assert rows["tb"]["expected_finish_at"] == to_iso(20.0)
+    # td has no run yet (waiting for tb), so only the forecast lists it; earliest first.
+    assert body["forecast"]["tasks"] == {
+        "tb": {"expected_start_at": None, "expected_finish_at": to_iso(20.0)},
+        "td": {"expected_start_at": to_iso(20.0), "expected_finish_at": to_iso(40.0)},
+    }
+    assert pipeline_view(record, runs)["tasks"][1]["expected_finish_at"] is None
