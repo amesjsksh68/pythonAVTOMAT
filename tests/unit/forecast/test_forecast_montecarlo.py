@@ -215,3 +215,70 @@ def test_empty_run_history_falls_back_to_task_samples() -> None:
         now=0.0,
     )
     assert r.p50_at > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Running tasks: their remaining time is sampled given how long they have run
+# ---------------------------------------------------------------------------
+
+# Only "a" is left, and it is running: all the spread comes from sampling it.
+SOLO_CHILDREN: dict[str, list[str]] = {"a": []}
+SOLO_PARENTS: dict[str, list[str]] = {"a": []}
+A_SAMPLES = [float(d) for d in range(1, 21)]  # 1..20 s
+
+
+def _run_solo(
+    *,
+    elapsed: float | None,
+    samples: list[float] = A_SAMPLES,
+    history: list[dict[str, float]] | None = None,
+    point_until: float = 100.0 + 7.0,
+) -> MonteCarloResult:
+    return _engine(n_trials=500).run(
+        SOLO_CHILDREN,
+        SOLO_PARENTS,
+        workers=1,
+        finished_at={},
+        running_until={"a": point_until},
+        task_samples={"a": samples},
+        run_history=history or [],
+        priority=fifo,
+        now=100.0,
+        running_elapsed=None if elapsed is None else {"a": elapsed},
+    )
+
+
+def test_a_running_task_is_sampled_from_its_tail() -> None:
+    # Ran 10 s; history 1..20 s. Its whole duration is one of 11..20, so it ends
+    # 1..10 s from now: spread, and never before "now + 1".
+    r = _run_solo(elapsed=10.0)
+
+    assert 100.0 + 1.0 <= r.p10_at < r.p50_at < r.p90_at <= 100.0 + 10.0
+
+
+def test_without_elapsed_a_running_task_keeps_the_point_estimate() -> None:
+    r = _run_solo(elapsed=None)
+
+    assert r.p10_at == r.p50_at == r.p90_at == 107.0
+
+
+def test_a_task_past_almost_all_its_history_keeps_the_point_estimate() -> None:
+    # Ran 18.5 s: only 19 and 20 are longer, below min_tail (3). The history says
+    # too little, so the point estimate (the "as much again" rule upstream) stays.
+    r = _run_solo(elapsed=18.5)
+
+    assert r.p10_at == r.p90_at == 107.0
+
+
+def test_the_trials_past_run_supplies_the_duration_when_it_is_long_enough() -> None:
+    # The only past run had "a" at 15 s > 10 s elapsed: every trial uses it (keeps the
+    # run's correlation), so the finish is exactly 5 s from now.
+    r = _run_solo(elapsed=10.0, history=[{"a": 15.0}])
+
+    assert r.p10_at == r.p90_at == 105.0
+
+
+def test_a_past_run_shorter_than_elapsed_falls_back_to_the_tail() -> None:
+    r = _run_solo(elapsed=10.0, history=[{"a": 4.0}])
+
+    assert 101.0 <= r.p10_at < r.p90_at <= 110.0

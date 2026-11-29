@@ -19,6 +19,7 @@ from benchmarks.forecast_scenarios import (
     accuracy_runs,
     bench_hang,
     brier,
+    calibration_error,
     detection_minutes,
     false_alarm_share,
     first_crossing,
@@ -148,6 +149,14 @@ async def test_without_monte_carlo_the_fields_stay_empty() -> None:
     results = await mc_runs(CHAIN, 2, Noise(), 1, "t", mc_trials=None, deadline_after=1.0)
 
     assert all(p.p50_at is None and p.deadline_probability is None for p in results[0].probes)
+
+
+def test_calibration_error() -> None:
+    # "80 %" that comes true 4 times out of 5 is calibrated; "100 %" never true is not.
+    assert calibration_error([(0.8, True)] * 4 + [(0.8, False)]) == pytest.approx(0.0)
+    assert calibration_error([(1.0, False)] * 3) == 1.0
+    # Half the forecasts off by 0.5, half exact: 0.25 overall.
+    assert calibration_error([(0.5, True), (0.5, True), (0.0, False), (0.0, False)]) == 0.25
 
 
 def test_brier() -> None:

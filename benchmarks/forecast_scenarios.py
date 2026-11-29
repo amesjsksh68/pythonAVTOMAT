@@ -799,6 +799,10 @@ class McRow:
     """The same for the point forecast read as 0 / 1: "finish_at is before the deadline"."""
     brier_base: float
     """The same for a constant: the share of runs on time over the whole row."""
+    brier_mc_late: float
+    """Brier score of deadline_probability at the last probe (75 % of the run) only."""
+    calibration_mc: float
+    """Calibration error of deadline_probability: see ``calibration_error``."""
     ms_mc: float
     """Median wall-clock milliseconds of one forecast with Monte Carlo."""
     ms_point: float
@@ -857,6 +861,26 @@ def brier(pairs: Sequence[tuple[float, bool]]) -> float:
     return statistics.fmean((p - float(y)) ** 2 for p, y in pairs)
 
 
+CALIBRATION_BINS = 5
+
+
+def calibration_error(pairs: Sequence[tuple[float, bool]], bins: int = CALIBRATION_BINS) -> float:
+    """How far stated probabilities are from what happens (0 = perfectly calibrated).
+
+    Probabilities go into ``bins`` equal-width bins; in each, the gap between the mean
+    probability and the share of ``True`` outcomes, weighted by the bin's size. "80 %"
+    that comes true 60 % of the time adds 0.2 for its share of the forecasts.
+    """
+    grouped: list[list[tuple[float, bool]]] = [[] for _ in range(bins)]
+    for prob, y in pairs:
+        grouped[min(int(prob * bins), bins - 1)].append((prob, y))
+    return sum(
+        len(g) * abs(statistics.fmean(q for q, _ in g) - statistics.fmean(y for _, y in g))
+        for g in grouped
+        if g
+    ) / len(pairs)
+
+
 def rel(r: RunResult, probe: Probe, value: float) -> float:
     return (value - r.finish) / (r.finish - (r.start + probe.at))
 
@@ -882,8 +906,9 @@ async def bench_mc(runs: int, seed: int = 0, trials: int = MC_TRIALS) -> list[Mc
             below_p90.append(statistics.fmean(r.finish <= (p.p90_at or 0.0) for r, p in pairs))
         on_time = [r.finish <= r.start + deadline_after for r in with_mc]
         base_rate = statistics.fmean(on_time)
-        mc_pairs, point_pairs, base_pairs = [], [], []
+        mc_pairs, point_pairs, base_pairs, late_pairs = [], [], [], []
         for r, y in zip(with_mc, on_time, strict=True):
+            late_pairs.append((r.probes[-1].deadline_probability or 0.0, y))
             for p in r.probes:
                 mc_pairs.append((p.deadline_probability or 0.0, y))
                 point_pairs.append((float(p.finish_at <= r.start + deadline_after), y))
@@ -898,6 +923,8 @@ async def bench_mc(runs: int, seed: int = 0, trials: int = MC_TRIALS) -> list[Mc
                 brier(mc_pairs),
                 brier(point_pairs),
                 brier(base_pairs),
+                brier(late_pairs),
+                calibration_error(mc_pairs),
                 1000 * statistics.median(p.seconds for r in with_mc for p in r.probes),
                 1000 * statistics.median(p.seconds for r in without for p in r.probes),
             )
@@ -922,14 +949,14 @@ def mc_accuracy_table(rows: list[McRow]) -> str:
 
 def mc_deadline_table(rows: list[McRow]) -> str:
     lines = [
-        "| task noise | Brier: MC probability | point forecast, 0/1 | constant base rate "
-        "| ms per forecast: MC | point |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| task noise | Brier: MC probability | at 75% | point forecast, 0/1 "
+        "| constant base rate | MC calibration error | ms per forecast: MC | point |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
         lines.append(
-            f"| {r.label} | {r.brier_mc:.3f} | {r.brier_point:.3f} | {r.brier_base:.3f} "
-            f"| {r.ms_mc:.1f} | {r.ms_point:.2f} |"
+            f"| {r.label} | {r.brier_mc:.3f} | {r.brier_mc_late:.3f} | {r.brier_point:.3f} "
+            f"| {r.brier_base:.3f} | {r.calibration_mc:.3f} | {r.ms_mc:.1f} | {r.ms_point:.2f} |"
         )
     return "\n".join(lines)
 
@@ -980,8 +1007,10 @@ async def run_all(
     )
     out(mc_accuracy_table(mc_rows))
     out(
-        "\nDeadline probability: Brier score (lower is better; 0.25 = a coin), "
-        "pooled over the three probes; cost of one forecast.\n"
+        "\nDeadline probability: Brier score (lower is better; 0.25 = a coin), pooled "
+        "over the three probes and at 75 % alone; calibration error (0 = stated "
+        f"probabilities come true as often as stated, {CALIBRATION_BINS} bins); "
+        "cost of one forecast.\n"
     )
     out(mc_deadline_table(mc_rows))
 
