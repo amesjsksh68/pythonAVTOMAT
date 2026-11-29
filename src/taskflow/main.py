@@ -98,6 +98,10 @@ def build_core(
         state = coordinator.active_pipeline(run_id)
         return state.spec if state is not None else None
 
+    def _get_pipeline_deadline(run_id: int) -> float | None:
+        state = coordinator.active_pipeline(run_id)
+        return state.record.deadline_at if state is not None else None
+
     forecaster = Forecaster(
         estimator=estimator,
         repo=repo,
@@ -105,6 +109,7 @@ def build_core(
         workers=settings.max_concurrent,
         priority=priority,
         get_pipeline_spec=_get_pipeline_spec,  # type: ignore[arg-type]
+        get_pipeline_deadline=_get_pipeline_deadline,
         remaining_k=settings.forecast_remaining_k,
         recovered_margin_sec=settings.forecast_recovered_margin_sec,
         renotify_delta_sec=settings.forecast_renotify_delta_sec,

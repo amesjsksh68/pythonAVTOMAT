@@ -12,6 +12,7 @@ Usage::
 
     uv run python -m benchmarks.forecast_accuracy
     uv run python -m benchmarks.forecast_accuracy --runs 200 --workers 3
+    uv run python -m benchmarks.forecast_accuracy --warmup 0   # include the cold start
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from taskflow.core.clock import RealClock
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import EventBus
 from taskflow.core.executor import Executor
-from taskflow.core.forecast.estimator import DurationEstimator
+from taskflow.core.forecast.estimator import MIN_HISTORY, DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
 from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.policies import fifo
@@ -97,8 +98,8 @@ class _TrackingRepo:
         return await self._inner.task_duration_history(limit)
 
 
-async def _run_once(repo: _TrackingRepo, run_index: int, max_concurrent: int) -> None:
-    """Run the pipeline once and record the actual finish time."""
+async def _run_once(repo: _TrackingRepo, run_index: int, max_concurrent: int) -> int:
+    """Run the pipeline once, record the actual finish time and return the run id."""
     clock = RealClock()
     bus = EventBus()
     rng = random.Random(run_index)
@@ -181,6 +182,7 @@ async def _run_once(repo: _TrackingRepo, run_index: int, max_concurrent: int) ->
 
     if pr and pr.finished_at:
         repo.actual_finish[run_id] = pr.finished_at
+    return run_id
 
 
 def _mae(errors: list[float]) -> float:
@@ -276,26 +278,42 @@ def _print_mc_coverage(mc_snaps: list[_Snapshot], actual: dict[int, float]) -> N
     print()
 
 
-async def main(n_runs: int, workers: int) -> None:
+async def main(n_runs: int, workers: int, warmup: int) -> None:
     ctx = validation_context(HANDLERS)
     inner = SqliteStorage(":memory:", validation_context=ctx)
     repo = _TrackingRepo(inner)
     await inner.start()
 
-    print(f"Running {n_runs} pipeline(s) sequentially (workers={workers})…")
-    for i in range(n_runs):
-        await _run_once(repo, i, workers)
-        if (i + 1) % 10 == 0 or i + 1 == n_runs:
-            print(f"  {i + 1}/{n_runs}", end="\r", flush=True)
+    # Warm-up runs fill the duration history but are left out of the metrics. Until a
+    # task has MIN_HISTORY durations of its own the estimator may fall back to
+    # timeout / 2 (30 s for a ~2 s task): the handler pool excludes the task itself, so
+    # in run 2 it still holds only 4 samples. Those cold-start runs would dominate
+    # MAE / RMSE and hide the accuracy of the steady state.
+    total = warmup + n_runs
+    print(f"Running {warmup} warm-up + {n_runs} measured pipeline(s) (workers={workers})…")
+    warmup_ids: set[int] = set()
+    for i in range(total):
+        run_id = await _run_once(repo, i, workers)
+        if i < warmup:
+            warmup_ids.add(run_id)
+        if (i + 1) % 10 == 0 or i + 1 == total:
+            print(f"  {i + 1}/{total}", end="\r", flush=True)
 
     await inner.stop()
     print()
-    print_table(repo.snapshots, repo.actual_finish)
+    measured = {rid: t for rid, t in repo.actual_finish.items() if rid not in warmup_ids}
+    print_table(repo.snapshots, measured)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Forecast accuracy benchmark")
     parser.add_argument("--runs", type=int, default=50, help="pipeline runs (default 50)")
     parser.add_argument("--workers", type=int, default=2, help="worker slots (default 2)")
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=MIN_HISTORY,
+        help=f"runs that fill the history but are not measured (default {MIN_HISTORY})",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.runs, args.workers))
+    asyncio.run(main(args.runs, args.workers, args.warmup))
