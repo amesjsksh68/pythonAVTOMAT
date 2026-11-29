@@ -18,10 +18,12 @@ from benchmarks.forecast_scenarios import (
     Pipeline,
     accuracy_runs,
     bench_hang,
+    brier,
     detection_minutes,
     false_alarm_share,
     first_crossing,
     hang_runs,
+    mc_runs,
     recovered_at,
     run_all,
     trailing_mean,
@@ -124,15 +126,45 @@ def test_trailing_mean() -> None:
     assert trailing_mean([3.0, 1.0, 2.0, 6.0], 3) == [3.0, 2.0, 2.0, 3.0]
 
 
+# -- Monte Carlo ----------------------------------------------------------------------
+
+
+async def test_noiseless_monte_carlo_is_exact_and_sure() -> None:
+    # Every run identical: all trials agree, so p50 = p90 = the actual finish, and the
+    # probability of a deadline past the makespan is 1.
+    makespan = sum(CHAIN.base.values())
+    results = await mc_runs(CHAIN, 2, Noise(), 3, "t", mc_trials=20, deadline_after=makespan + 1)
+
+    for r in results:
+        for p in r.probes:
+            assert p.p50_at is not None
+            assert p.p90_at is not None
+            assert abs(p.p50_at - r.finish) < EXACT
+            assert abs(p.p90_at - r.finish) < EXACT
+            assert p.deadline_probability == 1.0
+
+
+async def test_without_monte_carlo_the_fields_stay_empty() -> None:
+    results = await mc_runs(CHAIN, 2, Noise(), 1, "t", mc_trials=None, deadline_after=1.0)
+
+    assert all(p.p50_at is None and p.deadline_probability is None for p in results[0].probes)
+
+
+def test_brier() -> None:
+    assert brier([(1.0, True), (0.0, False)]) == 0.0
+    assert brier([(0.5, True), (0.5, False)]) == 0.25
+    assert brier([(1.0, False)]) == 1.0
+
+
 # -- end to end -----------------------------------------------------------------------
 
 
-async def test_run_all_prints_five_tables() -> None:
+async def test_run_all_prints_seven_tables() -> None:
     lines: list[str] = []
 
-    await run_all(3, out=lines.append)
+    await run_all(3, out=lines.append, mc_trials=20)
 
     text = "\n".join(lines)
-    for heading in ("1. Noise", "2. Shape", "3. Shift", "4. Hang", "5. [SLOW]"):
+    for heading in ("1. Noise", "2. Shape", "3. Shift", "4. Hang", "5. [SLOW]", "6. Monte Carlo"):
         assert heading in text
-    assert sum(line.startswith("|---") for line in text.splitlines()) == 5  # table rules
+    assert sum(line.startswith("|---") for line in text.splitlines()) == 7  # table rules

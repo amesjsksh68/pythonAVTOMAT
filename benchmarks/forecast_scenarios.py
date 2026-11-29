@@ -28,10 +28,12 @@ Scenarios:
                 alert comes, with and without the periodic re-check.
 5. overrun    — the [SLOW] alert: false alarms on ordinary noisy runs and the time
                 to report a real hang, per ``overrun_factor``.
+6. montecarlo — whether the Monte Carlo p50 / p90 and deadline probability are
+                calibrated and worth their cost next to the point forecast.
 
 Usage::
 
-    uv run python -m benchmarks.forecast_scenarios            # ~1-2 min
+    uv run python -m benchmarks.forecast_scenarios            # ~2.5 min, 2 of them Monte Carlo
     uv run python -m benchmarks.forecast_scenarios --quick    # smoke run, seconds
 """
 
@@ -42,6 +44,7 @@ import asyncio
 import random
 import statistics
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +63,7 @@ from taskflow.core.events import (
 )
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.forecaster import Forecaster
+from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.forecast.simulator import simulate
 from taskflow.core.policies import fifo
 from taskflow.core.registry import PipelineSpec
@@ -200,6 +204,12 @@ class Probe:
     finish_at: float
     """Simulation forecast (the service's ``finish_at``), absolute."""
     cpm_finish_at: float
+    p50_at: float | None = None
+    p90_at: float | None = None
+    deadline_probability: float | None = None
+    """Monte Carlo fields: ``None`` unless the bench has ``mc_trials``."""
+    seconds: float = 0.0
+    """Wall-clock time the re-check took: the cost of one forecast."""
 
 
 @dataclass
@@ -227,11 +237,21 @@ class Bench:
         *,
         strategy: Strategy = "median",
         overrun_factor: float = 3.0,
+        mc_trials: int | None = None,
+        mc_seed: str = "mc",
+        deadline_after: float | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.workers = workers
         self.clock = ManualClock()
         self.bus = EventBus()
+        self.deadline_after = deadline_after
+        self._run_start = 0.0
+        mc_engine = (
+            None
+            if mc_trials is None
+            else MonteCarloEngine(rng=random.Random(mc_seed), n_trials=mc_trials)
+        )
         self.forecaster = Forecaster(
             estimator=DurationEstimator(default_strategy=strategy),
             repo=InMemoryRunRepository(),
@@ -239,13 +259,20 @@ class Bench:
             workers=workers,
             priority=fifo,
             get_pipeline_spec=lambda run_id: pipeline.spec,
+            get_pipeline_deadline=self._deadline,
             overrun_factor=overrun_factor,
+            mc_engine=mc_engine,
         )
         self.forecaster.subscribe(self.bus)
         self.bus.subscribe(TaskOverrun, self._on_overrun)
         self._run_id = 0
         self._task_run_id = 0
         self._current: RunResult | None = None
+
+    def _deadline(self, run_id: int) -> float | None:
+        if self.deadline_after is None:
+            return None
+        return self._run_start + self.deadline_after
 
     def _on_overrun(self, event: TaskOverrun) -> None:
         if self._current is not None:
@@ -256,6 +283,7 @@ class Bench:
         self._run_id += 1
         run_id = self._run_id
         start = self.clock.t
+        self._run_start = start
         schedule = simulate(
             self.pipeline.spec.dag.children,
             self.pipeline.spec.dag.parents,
@@ -309,11 +337,21 @@ class Bench:
                 if forecast is not None:
                     result.after_success.append((self.clock.t - start, forecast.finish_at))
             else:
+                t0 = time.perf_counter()
                 await self.forecaster.recheck()
+                seconds = time.perf_counter() - t0
                 forecast = self.forecaster.get_forecast(run_id)
                 if forecast is not None:
                     result.probes.append(
-                        Probe(self.clock.t - start, forecast.finish_at, forecast.cpm_finish_at)
+                        Probe(
+                            self.clock.t - start,
+                            forecast.finish_at,
+                            forecast.cpm_finish_at,
+                            forecast.p50_at,
+                            forecast.p90_at,
+                            forecast.deadline_probability,
+                            seconds,
+                        )
                     )
 
         await self.bus.publish(
@@ -731,9 +769,177 @@ def overrun_table(rows: list[OverrunRow]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 6. Monte Carlo: calibration, accuracy of p50, deadline probability, cost
+# ---------------------------------------------------------------------------
+
+MC_TRIALS = 1000  # MonteCarloEngine's default
+MC_ROWS: list[tuple[str, Noise]] = [
+    ("jitter 20%", Noise(0.2)),
+    ("jitter 20%, outliers 5%", MODERATE),
+    ("jitter 50%, outliers 15%", HEAVY),
+    ("two modes: half the runs 5x", Noise(0.2, slow_mode_p=0.5)),
+]
+DEADLINE_SAMPLES = 2000
 
 
-async def run_all(runs: int, out: Callable[[str], None] = print) -> None:
+@dataclass(frozen=True)
+class McRow:
+    label: str
+    point_abs: tuple[float, ...]
+    """Mean |relative error| of the point forecast (``finish_at``) at each probe."""
+    p50_abs: tuple[float, ...]
+    """The same for the Monte Carlo p50."""
+    below_p50: tuple[float, ...]
+    """Share of runs that finished by p50 (nominal 50 %), at each probe."""
+    below_p90: tuple[float, ...]
+    """Share of runs that finished by p90 (nominal 90 %), at each probe."""
+    brier_mc: float
+    """Brier score of deadline_probability against "finished by the deadline"."""
+    brier_point: float
+    """The same for the point forecast read as 0 / 1: "finish_at is before the deadline"."""
+    brier_base: float
+    """The same for a constant: the share of runs on time over the whole row."""
+    ms_mc: float
+    """Median wall-clock milliseconds of one forecast with Monte Carlo."""
+    ms_point: float
+
+
+def median_makespan(pipeline: Pipeline, workers: int, noise: Noise, rng: random.Random) -> float:
+    """Deadline that half the runs meet: the median makespan under ``noise``."""
+    spans = []
+    for _ in range(DEADLINE_SAMPLES):
+        d = noise.sample(pipeline.base, rng)
+        spans.append(
+            simulate(
+                pipeline.spec.dag.children,
+                pipeline.spec.dag.parents,
+                workers,
+                finished_at={},
+                running_until={},
+                duration=d.__getitem__,
+                priority=fifo,
+                now=0.0,
+            ).finish_at
+        )
+    return statistics.median(spans)
+
+
+async def mc_runs(
+    pipeline: Pipeline,
+    workers: int,
+    noise: Noise,
+    runs: int,
+    seed: str,
+    *,
+    mc_trials: int | None,
+    deadline_after: float,
+) -> list[RunResult]:
+    """Like ``accuracy_runs``, with a deadline and optionally Monte Carlo."""
+    rng = random.Random(seed)  # same runs with and without Monte Carlo
+    bench = Bench(
+        pipeline,
+        workers,
+        mc_trials=mc_trials,
+        mc_seed=f"{seed}-engine",
+        deadline_after=deadline_after,
+    )
+    await bench.warm_up(noise, rng)
+    results = []
+    for _ in range(runs):
+        durations = noise.sample(pipeline.base, rng)
+        results.append(
+            await bench.run(durations, probes_at_fractions(pipeline, durations, workers))
+        )
+    return results
+
+
+def brier(pairs: Sequence[tuple[float, bool]]) -> float:
+    return statistics.fmean((p - float(y)) ** 2 for p, y in pairs)
+
+
+def rel(r: RunResult, probe: Probe, value: float) -> float:
+    return (value - r.finish) / (r.finish - (r.start + probe.at))
+
+
+async def bench_mc(runs: int, seed: int = 0, trials: int = MC_TRIALS) -> list[McRow]:
+    rows = []
+    for label, noise in MC_ROWS:
+        deadline_after = median_makespan(WIDE, 2, noise, random.Random(f"dl-{label}-{seed}"))
+        run_seed = f"mc-{label}-{seed}"
+        with_mc = await mc_runs(
+            WIDE, 2, noise, runs, run_seed, mc_trials=trials, deadline_after=deadline_after
+        )
+        without = await mc_runs(
+            WIDE, 2, noise, runs, run_seed, mc_trials=None, deadline_after=deadline_after
+        )
+        probes = range(len(PROBE_FRACTIONS))
+        point_abs, p50_abs, below_p50, below_p90 = [], [], [], []
+        for i in probes:
+            pairs = [(r, r.probes[i]) for r in with_mc]
+            point_abs.append(mean_abs([rel(r, p, p.finish_at) for r, p in pairs]))
+            p50_abs.append(mean_abs([rel(r, p, p.p50_at or 0.0) for r, p in pairs]))
+            below_p50.append(statistics.fmean(r.finish <= (p.p50_at or 0.0) for r, p in pairs))
+            below_p90.append(statistics.fmean(r.finish <= (p.p90_at or 0.0) for r, p in pairs))
+        on_time = [r.finish <= r.start + deadline_after for r in with_mc]
+        base_rate = statistics.fmean(on_time)
+        mc_pairs, point_pairs, base_pairs = [], [], []
+        for r, y in zip(with_mc, on_time, strict=True):
+            for p in r.probes:
+                mc_pairs.append((p.deadline_probability or 0.0, y))
+                point_pairs.append((float(p.finish_at <= r.start + deadline_after), y))
+                base_pairs.append((base_rate, y))
+        rows.append(
+            McRow(
+                label,
+                tuple(point_abs),
+                tuple(p50_abs),
+                tuple(below_p50),
+                tuple(below_p90),
+                brier(mc_pairs),
+                brier(point_pairs),
+                brier(base_pairs),
+                1000 * statistics.median(p.seconds for r in with_mc for p in r.probes),
+                1000 * statistics.median(p.seconds for r in without for p in r.probes),
+            )
+        )
+    return rows
+
+
+def mc_accuracy_table(rows: list[McRow]) -> str:
+    lines = [
+        "| task noise | point 25 / 50 / 75% | MC p50 25 / 50 / 75% | by p50 (50%) | by p90 (90%) |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.label} | {' / '.join(pct(x) for x in r.point_abs)} "
+            f"| {' / '.join(pct(x) for x in r.p50_abs)} "
+            f"| {' / '.join(pct(x) for x in r.below_p50)} "
+            f"| {' / '.join(pct(x) for x in r.below_p90)} |"
+        )
+    return "\n".join(lines)
+
+
+def mc_deadline_table(rows: list[McRow]) -> str:
+    lines = [
+        "| task noise | Brier: MC probability | point forecast, 0/1 | constant base rate "
+        "| ms per forecast: MC | point |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.label} | {r.brier_mc:.3f} | {r.brier_point:.3f} | {r.brier_base:.3f} "
+            f"| {r.ms_mc:.1f} | {r.ms_point:.2f} |"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+
+
+async def run_all(
+    runs: int, out: Callable[[str], None] = print, *, mc_trials: int = MC_TRIALS
+) -> None:
     reps_shift = max(3, runs // 10)
     reps_hang = max(3, runs // 2)
 
@@ -764,6 +970,20 @@ async def run_all(runs: int, out: Callable[[str], None] = print) -> None:
         f"hang detection over {reps_hang} runs.\n"
     )
     out(overrun_table(await bench_overrun(runs, reps_hang)))
+
+    mc_rows = await bench_mc(runs, trials=mc_trials)
+    out(
+        f"\n6. Monte Carlo ({mc_trials} trials): wide graph, 2 workers, {runs} runs per row; "
+        "deadline = median makespan, so about half the runs are late.\n"
+        "Mean |error| of the point forecast and of the MC p50; share of runs that "
+        "finished by p50 and by p90.\n"
+    )
+    out(mc_accuracy_table(mc_rows))
+    out(
+        "\nDeadline probability: Brier score (lower is better; 0.25 = a coin), "
+        "pooled over the three probes; cost of one forecast.\n"
+    )
+    out(mc_deadline_table(mc_rows))
 
 
 def main(argv: list[str] | None = None) -> None:
