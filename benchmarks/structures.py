@@ -31,8 +31,11 @@ what lazy deletion without compaction pays in memory.
 
 Usage::
 
-    uv run python -m benchmarks.structures            # 10^3 .. 10^6, tables only
+    uv run python -m benchmarks.structures            # 10^3 .. 10^6 + charts
     uv run python -m benchmarks.structures --quick    # 10^3 .. 10^4, a few seconds
+    uv run python -m benchmarks.structures --no-plot  # tables only
+
+Charts go to ``benchmarks/results/`` (the PNGs the README shows).
 """
 
 from __future__ import annotations
@@ -315,6 +318,48 @@ def queue_table(results: list[QueueResult]) -> list[list[str]]:
     return [[f"{n:,}", *(f"{by_n[n][name]:.2f}" for name in names)] for n in sorted(by_n)]
 
 
+def plot_queues(results: list[QueueResult], out_dir: Path | None = None) -> Path:
+    from benchmarks.plotting import RESULTS_DIR, line_chart, new_figure, save
+
+    fig, (ax,) = new_figure()
+    series = {
+        cls.name: [(r.n, r.us_per_op) for r in results if r.structure == cls.name] for cls in QUEUES
+    }
+    line_chart(
+        ax,
+        series,
+        title="Timer queue: push + pop-min at size n",
+        xlabel="queue size n",
+        ylabel="microseconds per operation",
+    )
+    return save(fig, "structures_queue.png", out_dir or RESULTS_DIR)
+
+
+def plot_cancels(results: list[CancelResult], out_dir: Path | None = None) -> Path:
+    from benchmarks.plotting import RESULTS_DIR, line_chart, new_figure, save
+
+    fig, (time_ax, size_ax) = new_figure(ncols=2)
+
+    def series(value: Callable[[CancelResult], float]) -> dict[str, list[tuple[float, float]]]:
+        return {v: [(r.n, value(r)) for r in results if r.variant == v] for v in CANCEL_VARIANTS}
+
+    line_chart(
+        time_ax,
+        series(lambda r: r.seconds),
+        title=f"Reschedule storm ({RESCHEDULE_ROUNDS} rounds): time",
+        xlabel="live keys n",
+        ylabel="seconds, total",
+    )
+    line_chart(
+        size_ax,
+        series(lambda r: r.peak_heap),
+        title="Peak heap size (dead entries included)",
+        xlabel="live keys n",
+        ylabel="entries",
+    )
+    return save(fig, "structures_cancel.png", out_dir or RESULTS_DIR)
+
+
 def _timed(label: str, fn: Callable[[], None]) -> None:
     start = time.perf_counter()
     fn()
@@ -324,6 +369,7 @@ def _timed(label: str, fn: Callable[[], None]) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Timer-queue data-structure benchmark")
     parser.add_argument("--quick", action="store_true", help="small sizes only")
+    parser.add_argument("--no-plot", action="store_true", help="print tables only")
     args = parser.parse_args(argv)
     sizes = QUICK_SIZES if args.quick else FULL_SIZES
 
@@ -334,6 +380,8 @@ def main(argv: list[str] | None = None) -> None:
             ["n", *(cls.name for cls in QUEUES)],
             queue_table(results),
         )
+        if not args.no_plot:
+            print(f"chart: {plot_queues(results)}")
 
     def cancels() -> None:
         results = run_cancels(LAZY_QUICK_SIZES if args.quick else LAZY_FULL_SIZES)
@@ -342,6 +390,8 @@ def main(argv: list[str] | None = None) -> None:
             ["n keys", *CANCEL_VARIANTS],
             cancel_table(results),
         )
+        if not args.no_plot:
+            print(f"chart: {plot_cancels(results)}")
 
     _timed("queues", queues)
     _timed("cancellation", cancels)

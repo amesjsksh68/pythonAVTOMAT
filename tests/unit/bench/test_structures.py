@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 import pytest
 from benchmarks.structures import (
@@ -12,6 +13,8 @@ from benchmarks.structures import (
     TimerQueue,
     bench_cancel,
     bench_queue,
+    plot_cancels,
+    plot_queues,
 )
 
 
@@ -60,3 +63,14 @@ def test_compaction_bounds_the_heap_and_its_absence_does_not():
     # Garbage is rebuilt away as soon as it outnumbers the live entries.
     assert 500 < compact.peak_heap <= 2 * 500
     assert lazy.peak_heap == 500 * 7  # every reschedule leaves one dead entry behind
+
+
+def test_charts_are_written_as_png(tmp_path: Path):
+    queues = [bench_queue(cls, n, min_time=0.0) for n in (100, 1000) for cls in QUEUES]
+    cancels = [bench_cancel(v, n, rounds=2) for n in (100, 200) for v in CANCEL_VARIANTS]
+
+    paths = [plot_queues(queues, tmp_path), plot_cancels(cancels, tmp_path)]
+
+    for path in paths:
+        assert path.parent == tmp_path
+        assert path.read_bytes()[1:4] == b"PNG"  # the signature is byte 0x89, then "PNG"
