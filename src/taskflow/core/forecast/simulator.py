@@ -4,9 +4,8 @@ Time jumps from event to event (task completions), not tick by tick, so the
 loop runs in O((V + E) log V) regardless of wall-clock durations.
 
 Work-conserving invariant: at every step, either all workers are busy or
-the ready queue is empty.  The inner ``while ready and busy < workers`` loop
-maintains this: it fills every free slot before the next completion event is
-popped.
+the ready queue is empty.  ``fill()`` maintains this: it fills every free slot
+before the next completion event is popped.
 
 The same ``priority`` function used by the real dispatcher must be passed here
 (PLAN.md 3.2.6).  Using a different ordering predicts a system that does not
@@ -81,12 +80,15 @@ def simulate(
     busy = len(running_until)
     t = now
 
-    while ready or events:
-        # Fill all free slots before advancing the clock.
+    def fill() -> None:
+        nonlocal busy
         while ready and busy < workers:
             _, _, v = heapq.heappop(ready)
             heapq.heappush(events, (t + duration(v), next(event_seq), v))
             busy += 1
+
+    while ready or events:
+        fill()  # all free slots, before advancing the clock
 
         if not events:
             break
@@ -94,6 +96,15 @@ def simulate(
         t, _, v = heapq.heappop(events)
         busy -= 1
         finish[v] = t
+        # The freed slot goes to an already-ready task *before* the children of v
+        # become ready, because that is what the dispatcher does: it refills the slot
+        # the moment the attempt ends and handles the outcome (which readies the
+        # children) only afterwards, so a slot never idles during the repository
+        # writes in between (Coordinator._run_attempt). Readying the children first
+        # here would let a high-priority child win a slot it cannot win for real.
+        # Under fifo the order is the same either way: children are always younger
+        # than the tasks already waiting.
+        fill()
 
         for c in sorted(children[v]):  # sorted for determinism
             if c in left:
