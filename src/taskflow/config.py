@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     forecast_renotify_delta_sec: float = Field(
         300.0, gt=0, description="SLA: re-alert when late_by grows by this many seconds"
     )
+    forecast_recheck_interval_sec: float = Field(
+        60.0,
+        gt=0,
+        description="SLA: re-forecast active runs this often, so a hanging task is noticed "
+        "before it finishes",
+    )
 
     @model_validator(mode="after")
     def _token_needs_a_chat(self) -> Self:

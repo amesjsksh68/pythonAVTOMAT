@@ -28,10 +28,20 @@ Time accounting:
   ``running_since``  dict holds the ``clock.now()`` reading at the moment
   RunStarted was received — a good approximation of the monotonic start —
   so elapsed = clock.now() - running_since[task_id].
+
+Periodic re-check: events alone leave the forecast frozen while a task runs, and the
+SLA is checked only when a task succeeds. A task that hangs for an hour publishes
+nothing for an hour, so the deadline alert would come after it finishes, often past
+the deadline. With ``recheck_interval_sec`` set, ``start`` launches a loop that
+re-forecasts every active run and checks its SLA at that interval. Together with
+``overrun_remaining`` (a hanging task moves the forecast later) the alert fires while
+there is still time to act. ``recheck`` is public so tests can drive it directly.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -52,7 +62,12 @@ from taskflow.core.events import (
 from taskflow.core.forecast.critical_path import bottom_levels, critical_path
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.montecarlo import MonteCarloEngine
-from taskflow.core.forecast.remaining import conditional_remaining, heuristic_remaining
+from taskflow.core.forecast.remaining import (
+    conditional_remaining,
+    heuristic_remaining,
+    is_overrun,
+    overrun_remaining,
+)
 from taskflow.core.forecast.simulator import simulate
 from taskflow.core.forecast.sla import SlaTracker
 from taskflow.core.policies import Priority
@@ -142,6 +157,9 @@ class Forecaster:
     ``None`` if it has none; read once per run, next to the spec. In production it is
     ``coordinator.active_pipeline(run_id).record.deadline_at``: the coordinator computes
     the deadline when the run starts. Without it the SLA check never runs.
+
+    ``recheck_interval_sec`` turns on the periodic re-check (``start`` / ``stop``, so
+    the forecaster is a ``Lifecycle``); ``None`` keeps the forecast purely event-driven.
     """
 
     def __init__(
@@ -159,6 +177,7 @@ class Forecaster:
         mc_engine: MonteCarloEngine | None = None,
         on_bottom_levels: Callable[[Mapping[str, float]], None] | None = None,
         get_pipeline_deadline: Callable[[int], float | None] | None = None,
+        recheck_interval_sec: float | None = None,
     ) -> None:
         self._estimator = estimator
         self._repo = repo
@@ -180,6 +199,9 @@ class Forecaster:
         # Completed successful runs for MC bootstrap, oldest first.
         self._run_history: deque[dict[str, float]] = deque(maxlen=_RUN_HISTORY_SIZE)
         self._bus: EventBus | None = None
+        self._recheck_interval = recheck_interval_sec
+        self._recheck_stop = asyncio.Event()
+        self._recheck_task: asyncio.Task[None] | None = None
 
     def subscribe(self, bus: EventBus) -> None:
         """Subscribe to the events that drive re-forecast."""
@@ -192,6 +214,50 @@ class Forecaster:
 
     def get_forecast(self, pipeline_run_id: int) -> PipelineForecast | None:
         return self._forecasts.get(pipeline_run_id)
+
+    # -- periodic re-check ------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Launch the re-check loop if ``recheck_interval_sec`` is set (idempotent)."""
+        if self._recheck_interval is None or self._recheck_task is not None:
+            return
+        self._recheck_stop.clear()
+        self._recheck_task = asyncio.create_task(
+            self._recheck_forever(self._recheck_interval), name="forecast-recheck"
+        )
+
+    async def stop(self) -> None:
+        """Stop the loop; a re-check in progress finishes first (its alert is not lost)."""
+        if self._recheck_task is None:
+            return
+        self._recheck_stop.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._recheck_task
+        self._recheck_task = None
+
+    async def recheck(self) -> None:
+        """Re-forecast every active run and check its SLA.
+
+        Runs that finish while an earlier one is being checked are skipped: checking
+        them would recreate the SLA tracker ``_on_finished`` just dropped.
+        """
+        for run_id in list(self._run_states):
+            state = self._run_states.get(run_id)
+            if state is None:
+                continue
+            self._recalculate(state)
+            await self._check_sla(state)
+
+    async def _recheck_forever(self, interval: float) -> None:
+        while True:
+            next_at = self._clock.now() + interval
+            if await self._clock.sleep_until(next_at, self._recheck_stop):
+                return
+            try:
+                await self.recheck()
+            except Exception:
+                # The loop must outlive one bad re-check, or the alerts stop silently.
+                logger.exception("forecast: periodic re-check failed")
 
     async def warm_up(self) -> None:
         """Load history from storage and register known tasks (called at startup)."""
@@ -341,7 +407,11 @@ class Forecaster:
                 stats = self._estimator.get_stats(task_id)
                 samples = list(stats.samples()) if stats else []
                 rem = conditional_remaining(elapsed, samples, min_tail=_COND_MIN_TAIL)
-                if rem is None:
+                if rem is None and is_overrun(elapsed, samples, est.duration):
+                    task = state.spec.tasks.get(task_id)
+                    timeout = task.timeout if task is not None else 2 * est.duration
+                    rem = overrun_remaining(elapsed, timeout)
+                elif rem is None:
                     rem = heuristic_remaining(elapsed, est.duration, self._remaining_k)
             else:
                 rem = heuristic_remaining(elapsed, est.duration, self._remaining_k)

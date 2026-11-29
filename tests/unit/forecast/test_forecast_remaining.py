@@ -7,6 +7,8 @@ import pytest
 from taskflow.core.forecast.remaining import (
     conditional_remaining,
     heuristic_remaining,
+    is_overrun,
+    overrun_remaining,
 )
 
 # ---------------------------------------------------------------------------
@@ -89,3 +91,39 @@ def test_conditional_tail_values_correct() -> None:
     # sorted tails: [5, 25, 75] → median = 25
     result = conditional_remaining(25.0, _SAMPLES, min_tail=3)
     assert result == pytest.approx(25.0)
+
+
+# ---------------------------------------------------------------------------
+# overrun_remaining / is_overrun
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected"),
+    [(40.0, 40.0), (600.0, 600.0), (3000.0, 3000.0)],
+)
+def test_overrun_assumes_as_much_again_as_already_ran(elapsed: float, expected: float) -> None:
+    # The longer the task hangs, the more is left: the forecast moves later with it.
+    assert overrun_remaining(elapsed, timeout=7200.0) == pytest.approx(expected)
+
+
+def test_overrun_is_capped_by_the_timeout() -> None:
+    # 400 s into a 600 s timeout: at most 200 s are left, whatever the rule says.
+    assert overrun_remaining(400.0, timeout=600.0) == pytest.approx(200.0)
+
+
+def test_overrun_is_never_negative_past_the_timeout() -> None:
+    # The attempt is about to be cancelled; the timer may read a hair past the limit.
+    assert overrun_remaining(601.0, timeout=600.0) == 0.0
+
+
+def test_is_overrun_compares_with_the_longest_recorded_run() -> None:
+    samples = [55.0, 60.0, 65.0]
+    assert not is_overrun(65.0, samples, estimate=60.0)
+    assert is_overrun(65.1, samples, estimate=60.0)
+
+
+def test_is_overrun_without_history_compares_with_the_estimate() -> None:
+    # No samples of its own: the estimate came from the handler pool or timeout / 2.
+    assert not is_overrun(30.0, [], estimate=30.0)
+    assert is_overrun(31.0, [], estimate=30.0)

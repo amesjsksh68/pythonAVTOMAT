@@ -113,10 +113,14 @@ def build_core(
         remaining_k=settings.forecast_remaining_k,
         recovered_margin_sec=settings.forecast_recovered_margin_sec,
         renotify_delta_sec=settings.forecast_renotify_delta_sec,
+        recheck_interval_sec=settings.forecast_recheck_interval_sec,
         # The forecaster owns the duration estimates, so it keeps lcpf's levels fresh.
         on_bottom_levels=priority.update if isinstance(priority, Lcpf) else None,
     )
     forecaster.subscribe(bus)
+    # After ``alerts``: resources stop in reverse, so the re-check loop stops first and
+    # an SLA alert it publishes on the way out still reaches the alert queue.
+    resources.append(forecaster)
 
     return Core(
         registry=registry,
