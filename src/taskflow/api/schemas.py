@@ -64,7 +64,7 @@ def pipeline_view(
         "started_at": to_iso(record.started_at),
         "finished_at": to_iso(record.finished_at),
         "deadline_at": to_iso(record.deadline_at),
-        "tasks": [task_run_view(run) for run in runs],
+        "tasks": [_with_expected(task_run_view(run), forecast) for run in runs],
         "forecast": _forecast_view(forecast, record),
     }
 
@@ -86,4 +86,19 @@ def _forecast_view(forecast: PipelineForecast | None, record: PipelineRun) -> di
         "p50_at": to_iso(forecast.p50_at),
         "p90_at": to_iso(forecast.p90_at),
         "deadline_probability": forecast.deadline_probability,
+        # Every unfinished task, including those whose run is not created yet
+        # (waiting for parents): the run's "tasks" list does not have them.
+        "tasks": {
+            task_id: {
+                "expected_start_at": to_iso(forecast.task_start_at.get(task_id)),
+                "expected_finish_at": to_iso(at),
+            }
+            for task_id, at in sorted(forecast.task_finish_at.items(), key=lambda kv: kv[1])
+        },
     }
+
+
+def _with_expected(view: dict[str, Any], forecast: PipelineForecast | None) -> dict[str, Any]:
+    """A task row plus its forecast finish; None once it is finished or with no forecast."""
+    at = forecast.task_finish_at.get(view["task_id"]) if forecast is not None else None
+    return {**view, "expected_finish_at": to_iso(at)}

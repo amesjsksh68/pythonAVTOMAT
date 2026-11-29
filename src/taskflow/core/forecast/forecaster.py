@@ -105,6 +105,10 @@ class PipelineForecast:
     ``preliminary``: True when confidence == "low" (little history).
     ``p50_at``, ``p90_at``: Monte Carlo quantiles (None when MC is not wired).
     ``deadline_probability``: MC probability of finishing before the deadline.
+    ``task_finish_at``: per unfinished task, its finish in the same simulation as
+    ``finish_at`` (wall time). Running tasks finish at their estimated remaining time,
+    waiting ones after their parents and a free worker slot.
+    ``task_start_at``: per task not started yet, its start in that simulation.
     """
 
     finish_at: float
@@ -116,6 +120,8 @@ class PipelineForecast:
     p50_at: float | None = None
     p90_at: float | None = None
     deadline_probability: float | None = None
+    task_finish_at: dict[str, float] = field(default_factory=dict)
+    task_start_at: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -512,6 +518,15 @@ class Forecaster:
             p50_at=p50_at,
             p90_at=p90_at,
             deadline_probability=deadline_prob,
+            task_finish_at={
+                t: at for t, at in sim_result.finish_times.items() if t not in state.finished_at
+            },
+            # A pending task holds a slot for exactly duration(t) in the simulation.
+            task_start_at={
+                t: at - duration(t)
+                for t, at in sim_result.finish_times.items()
+                if t not in state.finished_at and t not in running_until
+            },
         )
 
     def _monte_carlo(

@@ -49,7 +49,7 @@
   <section id="graph"></section>
   <section>
     <table>
-      <thead><tr><th>Задача</th><th>Статус</th><th>Попытка</th><th>Старт</th><th>Конец</th><th>Длительность</th><th>Ошибка</th></tr></thead>
+      <thead><tr><th>Задача</th><th>Статус</th><th>Попытка</th><th>Старт</th><th>Конец</th><th>Ожидаемое окончание</th><th>Длительность</th><th>Ошибка</th></tr></thead>
       <tbody id="tasks"></tbody>
     </table>
   </section>
@@ -118,7 +118,7 @@
     add("Конец", when(run.finished_at));
   }
 
-  function renderTasks(tasks) {
+  function renderTasks(tasks, forecast) {
     const body = document.getElementById("tasks");
     body.replaceChildren();
     for (const task of tasks) {
@@ -128,15 +128,31 @@
       cell(row, String(task.attempt), "num");
       cell(row, when(task.started_at), "num");
       cell(row, when(task.finished_at), "num");
+      cell(row, task.expected_finish_at ? `≈ ${when(task.expected_finish_at)}` : "—", "num");
       cell(row, task.duration_sec == null ? "—" : `${task.duration_sec.toFixed(2)} с`, "num");
       cell(row, task.error ?? "", "error");
+    }
+    // Tasks still waiting for their parents have no run yet, only a forecast.
+    const listed = new Set(tasks.map((task) => task.task_id));
+    for (const [taskId, expected] of Object.entries(forecast?.tasks ?? {})) {
+      if (listed.has(taskId)) continue;
+      const row = body.insertRow();
+      row.className = "empty";
+      cell(row, taskId);
+      cell(row, "ждёт родителей");
+      cell(row, "0", "num");
+      cell(row, "—", "num");
+      cell(row, "—", "num");
+      cell(row, `≈ ${when(expected.expected_finish_at)}`, "num");
+      cell(row, "—", "num");
+      cell(row, "", "error");
     }
   }
 
   function renderForecast(forecast, deadline) {
     const el = document.getElementById("forecast");
     if (!forecast) { el.style.display = "none"; return; }
-    el.style.display = "";
+    el.style.display = "block";  // not "": that falls back to the stylesheet's display: none
     const dur = (secs) => secs == null ? "—" : `${secs.toFixed(0)} с`;
     const cp = forecast.critical_path ?? [];
     const cpText = cp.map((id, i) => (i === 0 ? id : ` ==> ${id}`)).join("");
@@ -147,9 +163,13 @@
       <dl>
         <dt>Прогноз (симуляция)</dt><dd>${when(forecast.finish_at)}</dd>
         <dt>Нижняя граница (CPM)</dt><dd>${when(forecast.cpm_finish_at)}</dd>
-        ${forecast.p50_at ? `<dt>Монте-Карло p50 – p90</dt><dd>${when(forecast.p50_at)} – ${when(forecast.p90_at)}</dd>` : ""}
+        ${forecast.p50_at
+          ? `<dt>Монте-Карло p50 – p90</dt><dd>${when(forecast.p50_at)} – ${when(forecast.p90_at)}</dd>`
+          : `<dt>Монте-Карло</dt><dd class="empty">нет данных: нужно ≥ 5 успешных запусков каждой незавершённой задачи (или TASKFLOW_FORECAST_MC_TRIALS=0)</dd>`}
         ${deadline ? `<dt>Дедлайн</dt><dd>${when(deadline)}</dd>` : ""}
-        ${forecast.deadline_probability != null ? `<dt>Шанс успеть</dt><dd>${Math.round(forecast.deadline_probability * 100)} %</dd>` : ""}
+        ${forecast.deadline_probability != null
+          ? `<dt>Шанс успеть</dt><dd><b>${Math.round(forecast.deadline_probability * 100)} %</b></dd>`
+          : deadline ? `<dt>Шанс успеть</dt><dd class="empty">—</dd>` : ""}
         ${lateBy != null ? `<dt>Опоздание</dt><dd>${lateBy > 0 ? `<b style="color:#e03131">+${dur(lateBy)}</b>` : "в срок"}</dd>` : ""}
         <dt>Критический путь</dt><dd class="cp-path">${cpText || "—"}</dd>
         <dt>Узкое место</dt><dd>${forecast.bottleneck || "—"}</dd>
@@ -180,7 +200,7 @@
         const run = await getJson(`/pipelines/${runId}`);
         renderSummary(run);
         renderForecast(run.forecast, run.deadline_at);
-        renderTasks(run.tasks);
+        renderTasks(run.tasks, run.forecast);
         await renderGraph(runId, run.forecast?.critical_path);
       }
       document.getElementById("updated").textContent = `обновлено ${new Date().toLocaleTimeString()}`;
