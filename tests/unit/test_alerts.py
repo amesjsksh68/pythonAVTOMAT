@@ -109,6 +109,22 @@ def test_overrun_durations_and_plural(elapsed: float, typical: float, fragment: 
     assert fragment in (format_alert(overrun(elapsed, typical)) or "")
 
 
+def test_overrun_reminder_says_the_task_is_still_running() -> None:
+    event = TaskOverrun(
+        pipeline_run_id=7,
+        root_task="fetch",
+        task_id="load",
+        elapsed=360,
+        typical=60,
+        reminder=True,
+    )
+
+    assert format_alert(event) == (
+        "[SLOW] Задача load всё ещё идёт, уже 6 мин, в 6 раз дольше обычного (обычно 60 с); "
+        "пайплайн fetch (#7)"
+    )
+
+
 def test_overrun_of_a_near_instant_task_has_no_ratio() -> None:
     text = format_alert(overrun(120, 0.01))
 

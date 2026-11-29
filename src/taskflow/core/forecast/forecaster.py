@@ -37,9 +37,11 @@ re-forecasts every active run and checks its SLA at that interval. Together with
 ``overrun_remaining`` (a hanging task moves the forecast later) the alert fires while
 there is still time to act. ``recheck`` is public so tests can drive it directly.
 
-The re-check also publishes ``TaskOverrun`` (once per attempt) for a running task that
-has outrun its whole history and its median by ``overrun_factor``: a hang worth
-knowing about whether or not the run has a deadline.
+The re-check also publishes ``TaskOverrun`` for a running task that has outrun its
+whole history and its median by ``overrun_factor``: a hang worth knowing about whether
+or not the run has a deadline. After that it reminds each time the threshold doubles
+(3, 6, 12, 24 medians with the default factor), so an hour-long hang is a handful of
+messages, not one that scrolls away and not one a minute.
 """
 
 from __future__ import annotations
@@ -126,8 +128,11 @@ class _RunState:
     finished_at: dict[str, float] = field(default_factory=dict)
     running_since: dict[str, float] = field(default_factory=dict)
     saved_milestones: set[float] = field(default_factory=set)
-    overrun_alerted: set[str] = field(default_factory=set)
-    """Running tasks already reported as overrun; cleared when the attempt ends."""
+    next_overrun_at: dict[str, float] = field(default_factory=dict)
+    """Running tasks already reported as overrun -> elapsed seconds of the next reminder.
+
+    Cleared when the attempt ends, so a new attempt starts from the first alert again.
+    """
 
     @property
     def total_tasks(self) -> int:
@@ -166,7 +171,8 @@ class Forecaster:
     the deadline when the run starts. Without it the SLA check never runs.
 
     ``overrun_factor``: how many medians a running task must exceed (besides its
-    longest recorded run) before the re-check reports it as ``TaskOverrun``.
+    longest recorded run) before the re-check reports it as ``TaskOverrun``; reminders
+    follow each time that threshold doubles.
 
     ``recheck_interval_sec`` turns on the periodic re-check (``start`` / ``stop``, so
     the forecaster is a ``Lifecycle``); ``None`` keeps the forecast purely event-driven.
@@ -297,7 +303,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since[event.task_id] = self._clock.now()
-            state.overrun_alerted.discard(event.task_id)  # a new attempt may alert again
+            state.next_overrun_at.pop(event.task_id, None)  # a new attempt may alert again
             self._recalculate(state)
         except Exception:
             logger.exception(
@@ -310,7 +316,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
-            state.overrun_alerted.discard(event.task_id)
+            state.next_overrun_at.pop(event.task_id, None)
             state.finished_at[event.task_id] = event.finished_at
             # Only SUCCESS durations feed the estimator.
             self._estimator.add_duration(event.task_id, event.duration)
@@ -333,7 +339,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
-            state.overrun_alerted.discard(event.task_id)
+            state.next_overrun_at.pop(event.task_id, None)
             self._recalculate(state)
         except Exception:
             logger.exception("forecast: _on_failed failed", extra={"run_id": event.pipeline_run_id})
@@ -345,7 +351,7 @@ class Forecaster:
             if state is None:
                 return
             state.running_since.pop(event.task_id, None)
-            state.overrun_alerted.discard(event.task_id)
+            state.next_overrun_at.pop(event.task_id, None)
             self._recalculate(state)
         except Exception:
             logger.exception(
@@ -686,24 +692,41 @@ class Forecaster:
         ``overrun_factor`` medians (a task a hair past its maximum is not a hang).
         Only tasks with ``MIN_HISTORY`` runs of their own: without history "usual"
         is a guess, and the alert would fire on every cold start.
+
+        After the first alert, a reminder each time the threshold doubles:
+        ``max(longest, overrun_factor x median)`` x 2, x 4, ... The threshold doubles,
+        not the elapsed time of the last alert, so a late re-check does not shift the
+        whole series later.
         """
         if self._bus is None:
             return
         now = self._clock.now()
         for task_id, mono_start in list(state.running_since.items()):
-            if task_id in state.overrun_alerted:
-                continue
             stats = self._estimator.get_stats(task_id)
             if stats is None or len(stats.window) < MIN_HISTORY:
                 continue
             elapsed = now - mono_start
             typical = stats.median()
-            if (
-                not is_overrun(elapsed, stats.samples(), typical)
-                or elapsed < self._overrun_factor * typical
-            ):
+            next_at = state.next_overrun_at.get(task_id)
+            if next_at is None:
+                samples = stats.samples()
+                if (
+                    not is_overrun(elapsed, samples, typical)
+                    or elapsed < self._overrun_factor * typical
+                ):
+                    continue
+                # ``or elapsed``: a history of zero-second runs would never double.
+                threshold = max(max(samples), self._overrun_factor * typical) or elapsed
+                reminder = False
+            elif elapsed < next_at:
                 continue
-            state.overrun_alerted.add(task_id)
+            else:
+                threshold = next_at
+                reminder = True
+            # Past several doublings at once (re-check paused): one message, not a burst.
+            while threshold <= elapsed:
+                threshold *= 2
+            state.next_overrun_at[task_id] = threshold
             await self._bus.publish(
                 TaskOverrun(
                     pipeline_run_id=state.run_id,
@@ -711,6 +734,7 @@ class Forecaster:
                     task_id=task_id,
                     elapsed=elapsed,
                     typical=typical,
+                    reminder=reminder,
                 )
             )
 
