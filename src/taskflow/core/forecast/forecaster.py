@@ -15,6 +15,14 @@ Stage 5b adds:
   - ``MonteCarloEngine`` integration: p50/p90 and deadline_probability in
     PipelineForecast; three "montecarlo" snapshots (p10/p50/p90) per milestone.
 
+Stage 6: bottom levels for the ``lcpf`` policy. Levels need duration estimates, and
+the estimates live here, so the forecaster computes them (O(V + E) per pipeline) and
+hands them to ``on_bottom_levels`` whenever they may change: when it first sees a run
+of a pipeline and after every success (a new duration in the history). In production
+that callback is ``Lcpf.update``, the very instance the dispatcher and the simulator
+both use. The core still does not call the forecaster: the forecaster only writes into
+the policy object, and a failure here leaves the old levels in place.
+
 Time accounting:
   ``finished_at`` dict holds wall-clock finish times (seconds).
   ``running_since``  dict holds the ``clock.now()`` reading at the moment
@@ -26,7 +34,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -41,7 +49,7 @@ from taskflow.core.events import (
     SlaAtRisk,
     SlaRecovered,
 )
-from taskflow.core.forecast.critical_path import critical_path
+from taskflow.core.forecast.critical_path import bottom_levels, critical_path
 from taskflow.core.forecast.estimator import DurationEstimator
 from taskflow.core.forecast.montecarlo import MonteCarloEngine
 from taskflow.core.forecast.remaining import conditional_remaining, heuristic_remaining
@@ -125,6 +133,10 @@ class Forecaster:
 
     ``mc_engine`` is optional (stage 5b).  When provided, every forecast
     includes p50/p90 and deadline_probability from Monte Carlo.
+
+    ``on_bottom_levels`` is optional (stage 6): receives ``task_id -> bottom level``
+    of a pipeline whenever its estimates may have changed; ``Lcpf.update`` in
+    production when the ``lcpf`` policy is configured.
     """
 
     def __init__(
@@ -140,6 +152,7 @@ class Forecaster:
         recovered_margin_sec: float = 120.0,
         renotify_delta_sec: float = 300.0,
         mc_engine: MonteCarloEngine | None = None,
+        on_bottom_levels: Callable[[Mapping[str, float]], None] | None = None,
     ) -> None:
         self._estimator = estimator
         self._repo = repo
@@ -151,6 +164,7 @@ class Forecaster:
         self._recovered_margin_sec = recovered_margin_sec
         self._renotify_delta_sec = renotify_delta_sec
         self._mc_engine = mc_engine
+        self._on_bottom_levels = on_bottom_levels
         self._run_states: dict[int, _RunState] = {}
         self._forecasts: dict[int, PipelineForecast] = {}
         self._sla_trackers: dict[int, SlaTracker] = {}
@@ -216,6 +230,7 @@ class Forecaster:
             self._pipeline_durations.setdefault(event.pipeline_run_id, {})[event.task_id] = (
                 event.duration
             )
+            self._publish_levels(state)
             self._recalculate(state)
             await self._maybe_save_snapshots(state)
             await self._check_sla(state)
@@ -272,7 +287,28 @@ class Forecaster:
             self._estimator.register_task(task_id, task.handler, task.timeout)
         state = _RunState(run_id=pipeline_run_id, spec=spec, deadline=None)
         self._run_states[pipeline_run_id] = state
+        # Here, on the root's RunStarted: the bus delivers it before the root can
+        # finish, so the levels are in place before any child becomes ready.
+        self._publish_levels(state)
         return state
+
+    def _publish_levels(self, state: _RunState) -> None:
+        """Recompute the pipeline's bottom levels from current estimates and hand them
+        to ``on_bottom_levels``. Estimates use the default strategy, the same one the
+        forecast simulates with."""
+        if self._on_bottom_levels is None:
+            return
+        try:
+            dag = state.spec.dag
+            levels = bottom_levels(
+                topo_sort(dag.children),
+                dag.children,
+                lambda task_id: self._estimator.estimate(task_id).duration,
+            )
+            self._on_bottom_levels(levels)
+        except Exception:
+            # Stale levels only make lcpf pick a less ideal task; never fail the event.
+            logger.exception("forecast: bottom levels failed", extra={"run_id": state.run_id})
 
     def _recalculate(self, state: _RunState) -> None:
         try:

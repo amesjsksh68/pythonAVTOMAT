@@ -460,9 +460,10 @@ class Coordinator:
                     scheduled_at=self._clock.wall(),
                 )
         # Creation order approximates the order in which they became ready.
-        for run in sorted(state.runs.values(), key=lambda r: r.id):
-            if run.status in _WAITING:
-                self._enqueue(state, run.task_id)
+        waiting = sorted(
+            (r for r in state.runs.values() if r.status in _WAITING), key=lambda r: r.id
+        )
+        self._enqueue(state, *(run.task_id for run in waiting))
 
     async def _interrupt(self, run: TaskRun, *, retry: bool) -> TaskRun:
         """Close an attempt the dead process never finished (RUNNING in storage)."""
@@ -629,8 +630,16 @@ class Coordinator:
 
     # -- dispatcher -------------------------------------------------------------------
 
-    def _enqueue(self, state: PipelineState, task_id: str) -> None:
-        self._ready.push(state.run_id, task_id)
+    def _enqueue(self, state: PipelineState, *task_ids: str) -> None:
+        """Push tasks that became ready together, then dispatch once.
+
+        Together matters for any policy but ``fifo``: the dispatcher must choose among
+        all of them, exactly as the simulator does when one completion readies several
+        tasks. Pushing and dispatching one by one would start the first pushed task in
+        a free slot before its higher-priority siblings are even in the queue.
+        """
+        for task_id in task_ids:
+            self._ready.push(state.run_id, task_id)
         self._dispatch()
 
     def _dispatch(self) -> None:
@@ -718,8 +727,8 @@ class Coordinator:
         await self._repo.save_task_run(run)
         if state.cancelled:
             return  # children were already cancelled
-        # Sorted: siblings that become ready together enter the queue, and so start,
-        # in a deterministic order.
+        # Sorted: siblings that become ready together get deterministic readiness seqs.
+        ready: list[str] = []
         for child in sorted(state.spec.dag.children[outcome.task_id]):
             state.remaining[child] -= 1
             if state.remaining[child] == 0:
@@ -729,7 +738,10 @@ class Coordinator:
                     status=RunStatus.PENDING,
                     scheduled_at=self._clock.wall(),
                 )
-                self._enqueue(state, child)
+                ready.append(child)
+        # All at once, after the awaits: enqueueing each child as soon as its run exists
+        # would hand a free slot to the first sibling before the policy saw the others.
+        self._enqueue(state, *ready)
 
     async def _on_failure(self, state: PipelineState, outcome: RunFailed) -> None:
         policy = state.spec.tasks[outcome.task_id].retry

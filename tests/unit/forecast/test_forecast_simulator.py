@@ -146,3 +146,44 @@ def test_running_tasks_appear_as_events() -> None:
     sim = _sim(deps, durations, workers=1, now=0.0, running_until={"a": 4.0})
     assert sim.finish_at == pytest.approx(9.0)
     assert sim.finish_times["b"] == pytest.approx(9.0)
+
+
+def test_priority_ties_go_to_the_task_ready_first_not_to_the_name() -> None:
+    # One worker, every key equal. a and c start first (names sorted); a finishes at 1
+    # and readies z, c finishes at 2 and readies b. z was ready first, so it runs first
+    # although "b" < "z". That is how the dispatcher's ReadyItem breaks ties (seq).
+    dag = _dag({"a": [], "c": [], "z": ["a"], "b": ["c"]})
+
+    result = simulate(
+        dag.children,
+        dag.parents,
+        1,
+        finished_at={},
+        running_until={},
+        duration=lambda _: 1.0,
+        priority=lambda _task, _seq: 0.0,
+        now=0.0,
+    )
+
+    assert result.finish_times == {"a": 1.0, "c": 2.0, "z": 3.0, "b": 4.0}
+
+
+def test_freed_slot_goes_to_a_waiting_task_before_the_children_become_ready() -> None:
+    # One worker; p runs first, s waits. When p ends, its child k is preferred over s,
+    # but the dispatcher refills the slot before it handles p's outcome, so s (already
+    # waiting) gets it and k starts after s. The simulator must replay exactly that.
+    dag = _dag({"p": [], "s": [], "k": ["p"]})
+    urgency = {"p": 0.0, "k": 1.0, "s": 2.0}
+
+    result = simulate(
+        dag.children,
+        dag.parents,
+        1,
+        finished_at={},
+        running_until={},
+        duration=lambda _: 1.0,
+        priority=lambda task, _seq: urgency[task],
+        now=0.0,
+    )
+
+    assert result.finish_times == {"p": 1.0, "s": 2.0, "k": 3.0}

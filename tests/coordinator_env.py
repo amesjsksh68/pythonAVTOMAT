@@ -11,6 +11,7 @@ from typing import Any
 
 from taskflow.core.coordinator import Coordinator
 from taskflow.core.events import Event, EventBus
+from taskflow.core.policies import Priority, fifo
 from taskflow.core.ports import RunRepository, TaskRepository
 from taskflow.core.registry import TaskRegistry
 from taskflow.core.scheduler import Scheduler
@@ -66,6 +67,7 @@ def make_env(
     repo: RunRepository | None = None,
     tasks_repo: TaskRepository | None = None,
     clock: FakeClock | None = None,
+    priority: Priority = fifo,
 ) -> Env:
     """A coordinator on fakes. ``tasks`` go straight into the registry (not stored);
     pass ``repo`` / ``tasks_repo`` / ``clock`` to share them between two "processes"."""
@@ -92,6 +94,7 @@ def make_env(
         bus=bus,
         clock=clock,
         rng=random.Random(SEED),
+        priority=priority,
         max_concurrent=max_concurrent,
         max_active_runs=max_active_runs,
     )

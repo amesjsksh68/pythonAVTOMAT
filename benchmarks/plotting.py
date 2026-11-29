@@ -46,22 +46,14 @@ def line_chart(
     log: bool = True,
 ) -> None:
     """Draw ``series`` (name -> points) on ``ax`` with markers and end labels."""
+    ends: list[tuple[str, float, float]] = []
     for i, (name, points) in enumerate(series.items()):
         if not points:
             continue
         xs, ys = zip(*points, strict=True)
         color = SERIES[i % len(SERIES)]
         ax.plot(xs, ys, color=color, linewidth=2, marker="o", markersize=7, label=name)
-        # Direct label just right of the last point, in text ink, not the series color.
-        ax.annotate(
-            name,
-            (xs[-1], ys[-1]),
-            xytext=(8, 0),
-            textcoords="offset points",
-            va="center",
-            fontsize=9,
-            color=TEXT,
-        )
+        ends.append((name, xs[-1], ys[-1]))
     if log:
         ax.set_xscale("log")
         ax.set_yscale("log")
@@ -77,6 +69,33 @@ def line_chart(
     ax.tick_params(colors=TEXT_SECONDARY, labelsize=9)
     ax.margins(x=0.18)  # room for the end labels
     ax.legend(frameon=False, fontsize=9, labelcolor=TEXT)
+    _end_labels(ax, ends)
+
+
+LABEL_GAP_PX = 13
+
+
+def _end_labels(ax: Any, ends: list[tuple[str, float, float]]) -> None:
+    """Label each series just right of its last point, in text ink (not the series
+    color), pushing labels apart vertically where lines end close together."""
+    if not ends:
+        return
+    ax.figure.canvas.draw()  # fix the axis limits, so data -> pixel is final
+    to_px = ax.transData.transform
+    placed = sorted(((to_px((x, y))[1], name, x, y) for name, x, y in ends))
+    previous: float | None = None
+    for y_px, name, x, y in placed:
+        target = y_px if previous is None else max(y_px, previous + LABEL_GAP_PX)
+        previous = target
+        ax.annotate(
+            name,
+            (x, y),
+            xytext=(10, target - y_px),
+            textcoords="offset pixels",
+            va="center",
+            fontsize=9,
+            color=TEXT,
+        )
 
 
 def save(fig: Any, name: str, out_dir: Path = RESULTS_DIR) -> Path:
