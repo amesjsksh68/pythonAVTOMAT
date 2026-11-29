@@ -115,9 +115,11 @@ class SlaRecovered(Event):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TaskOverrun(Event):
-    """A running task has gone far past its usual duration (published once per attempt).
+    """A running task has gone far past its usual duration.
 
-    Independent of any deadline: a hang is worth knowing about on its own.
+    Published once when the attempt crosses the threshold, then as a reminder each
+    time the threshold doubles. Independent of any deadline: a hang is worth knowing
+    about on its own.
     """
 
     pipeline_run_id: int
@@ -127,6 +129,8 @@ class TaskOverrun(Event):
     """Seconds the current attempt has been running."""
     typical: float
     """Median of the task's recorded durations, seconds."""
+    reminder: bool = False
+    """``True`` for the repeats after the first alert of this attempt."""
 
 
 E = TypeVar("E", bound=Event)

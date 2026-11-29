@@ -221,23 +221,60 @@ async def test_without_an_interval_start_launches_nothing() -> None:
 
 
 # ---------------------------------------------------------------------------
-# TaskOverrun: the hang itself, reported once per attempt
+# TaskOverrun: the hang itself, then reminders as the threshold doubles
 # ---------------------------------------------------------------------------
 
 
-async def test_overrun_is_reported_once_at_three_medians() -> None:
+async def test_overrun_is_reported_at_three_medians() -> None:
     # load: median 60 s, longest 65 s. Past 65 s is not enough (120 s at t = 125 is
-    # silent); 3 x 60 = 180 s is, reached at the check at t = 185. Then no repeats.
+    # silent); 3 x 60 = 180 s is, reached at the check at t = 185.
     env = Env()
     await env.start_load()
 
-    await env.recheck_every_minute(60)
+    await env.recheck_every_minute(4)
 
     assert [at for at, _ in env.overruns] == [185.0]
     overrun = env.overruns[0][1]
     assert (overrun.task_id, overrun.root_task, overrun.pipeline_run_id) == ("load", "fetch", RUN)
     assert overrun.elapsed == 180.0
     assert overrun.typical == 60.0
+    assert not overrun.reminder
+
+
+async def test_reminders_come_each_time_the_threshold_doubles() -> None:
+    # 180 s, then 360, 720, 1440, 2880 s (6, 12, 24, 48 medians): an hour, five messages.
+    env = Env()
+    await env.start_load()
+
+    await env.recheck_every_minute(60)
+
+    assert [e.elapsed for _, e in env.overruns] == [180.0, 360.0, 720.0, 1440.0, 2880.0]
+    assert [e.reminder for _, e in env.overruns] == [False, True, True, True, True]
+
+
+async def test_a_late_recheck_does_not_shift_the_reminders() -> None:
+    # Checks at 200 s and 400 s: the reminder is due at 360 s (twice the 180 s
+    # threshold), not at 400 s (twice the elapsed time of the first alert).
+    env = Env()
+    await env.start_load()
+
+    for elapsed in (200.0, 400.0, 700.0, 730.0):
+        await env.clock.advance(elapsed - (env.clock.now() - FETCH_SEC))
+        await env.forecaster.recheck()
+
+    assert [e.elapsed for _, e in env.overruns] == [200.0, 400.0, 730.0]
+
+
+async def test_a_long_pause_gives_one_reminder_not_a_burst() -> None:
+    env = Env()
+    await env.start_load()
+    await env.recheck_every_minute(3)  # first alert at 180 s
+
+    await env.clock.advance(2000.0)  # 2180 s: past 360, 720 and 1440 at once
+    await env.forecaster.recheck()
+    await env.recheck_every_minute(11)  # up to 2840 s: the next one is due at 2880
+
+    assert [e.elapsed for _, e in env.overruns] == [180.0, 2180.0]
 
 
 async def test_overrun_does_not_need_a_deadline() -> None:

@@ -53,8 +53,9 @@ def format_alert(event: Event) -> str | None:
         )
         return f"{text} {PRELIMINARY}" if event.preliminary else text
     if isinstance(event, TaskOverrun):
+        still = "всё ещё идёт, уже" if event.reminder else "идёт уже"
         return (
-            f"[SLOW] Задача {event.task_id} идёт уже {_duration(event.elapsed)}"
+            f"[SLOW] Задача {event.task_id} {still} {_duration(event.elapsed)}"
             f"{_how_much_longer(event.elapsed, event.typical)}; "
             f"пайплайн {event.root_task} (#{event.pipeline_run_id})"
         )
