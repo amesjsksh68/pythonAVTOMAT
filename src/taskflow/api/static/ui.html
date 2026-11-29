@@ -147,7 +147,9 @@
       <dl>
         <dt>Прогноз (симуляция)</dt><dd>${when(forecast.finish_at)}</dd>
         <dt>Нижняя граница (CPM)</dt><dd>${when(forecast.cpm_finish_at)}</dd>
+        ${forecast.p50_at ? `<dt>Монте-Карло p50 – p90</dt><dd>${when(forecast.p50_at)} – ${when(forecast.p90_at)}</dd>` : ""}
         ${deadline ? `<dt>Дедлайн</dt><dd>${when(deadline)}</dd>` : ""}
+        ${forecast.deadline_probability != null ? `<dt>Шанс успеть</dt><dd>${Math.round(forecast.deadline_probability * 100)} %</dd>` : ""}
         ${lateBy != null ? `<dt>Опоздание</dt><dd>${lateBy > 0 ? `<b style="color:#e03131">+${dur(lateBy)}</b>` : "в срок"}</dd>` : ""}
         <dt>Критический путь</dt><dd class="cp-path">${cpText || "—"}</dd>
         <dt>Узкое место</dt><dd>${forecast.bottleneck || "—"}</dd>

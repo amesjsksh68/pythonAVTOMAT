@@ -7,11 +7,15 @@ pipelines of ``sleep(0)`` tasks finish in milliseconds; ``wait_for_status`` poll
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from taskflow.api.app import create_app
+from taskflow.config import Settings
+from taskflow.main import build_core
 from tests.integration.conftest import task_body
 
 POLL_TIMEOUT = 5.0
@@ -109,3 +113,16 @@ def test_runs_are_listed_newest_first_with_filters(client: TestClient) -> None:
 )
 def test_bad_run_filters_are_422(client: TestClient, params: dict[str, Any]) -> None:
     assert client.get("/runs", params=params).status_code == 422
+
+
+@pytest.mark.parametrize(("trials", "has_mc"), [(200, True), (0, False)])
+def test_monte_carlo_fields_follow_the_setting(db_path: Path, trials: int, has_mc: bool) -> None:
+    settings = Settings(db_path=str(db_path), forecast_mc_trials=trials)
+    with TestClient(create_app(build_core(settings))) as client:
+        forecast = run_diamond(client)["forecast"]
+
+    # The run is over, so with Monte Carlo every trial agrees on the actual finish.
+    assert (forecast["p50_at"] is not None) is has_mc
+    assert (forecast["p90_at"] is not None) is has_mc
+    if has_mc:
+        assert forecast["p50_at"] == forecast["p90_at"] == forecast["finish_at"]

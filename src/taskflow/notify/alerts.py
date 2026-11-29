@@ -47,9 +47,14 @@ def format_alert(event: Event) -> str | None:
             text += f"\nПропущены: {', '.join(event.skipped)}"
         return text
     if isinstance(event, SlaAtRisk):
+        chance = (
+            ""
+            if event.deadline_probability is None
+            else f" (шанс успеть {_percent(event.deadline_probability)})"
+        )
         text = (
             f"[SLA] Пайплайн {event.root_task} (#{event.pipeline_run_id}) может опоздать "
-            f"на {_minutes(event.late_by)}; узкое место: {event.bottleneck}"
+            f"на {_minutes(event.late_by)}{chance}; узкое место: {event.bottleneck}"
         )
         return f"{text} {PRELIMINARY}" if event.preliminary else text
     if isinstance(event, TaskOverrun):
@@ -76,6 +81,15 @@ def format_alert(event: Event) -> str | None:
 def _minutes(seconds: float) -> str:
     minutes = max(1, round(seconds / 60))
     return f"{minutes} мин"
+
+
+def _percent(p: float) -> str:
+    """'35 %'; never '0 %' or '100 %' unless certain: '<1 %', '>99 %'."""
+    if 0 < p < 0.01:
+        return "<1 %"
+    if 0.99 < p < 1:
+        return ">99 %"
+    return f"{round(p * 100)} %"
 
 
 def _duration(seconds: float) -> str:
