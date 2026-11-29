@@ -57,6 +57,15 @@ class DurationStats:
         """A snapshot of the window for bootstrap sampling (Monté-Carlo, stage 5b)."""
         return list(self.window)
 
+    def recency_weights(self) -> list[float]:
+        """EWMA weights of the window, oldest first: ``(1 - alpha) ** age``.
+
+        The same decay as ``ewma``, so a weighted statistic over the window follows a
+        regime change as fast as the ewma estimate does. Not normalised.
+        """
+        n = len(self.window)
+        return [(1 - self.alpha) ** (n - 1 - i) for i in range(n)]
+
 
 @dataclass(frozen=True)
 class DurationEstimate:
@@ -91,6 +100,11 @@ class DurationEstimator:
         self._stats: dict[str, DurationStats] = {}
         self._handler_of: dict[str, str] = {}
         self._timeout_of: dict[str, float] = {}
+
+    @property
+    def strategy(self) -> Literal["median", "ewma", "p90"]:
+        """The default strategy, used when ``estimate`` gets none."""
+        return self._strategy
 
     def register_task(self, task_id: str, handler: str, timeout: float) -> None:
         """Record task metadata (idempotent, called at registration and warm-up)."""

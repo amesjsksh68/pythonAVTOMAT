@@ -414,16 +414,29 @@ class Forecaster:
         now_mono: float,
         *,
         use_conditional: bool,
+        strategy: Literal["median", "ewma", "p90"] | None = None,
     ) -> dict[str, float]:
-        """Compute estimated wall-clock finish time for each running task."""
+        """Compute estimated wall-clock finish time for each running task.
+
+        ``strategy`` (default: the estimator's) drives both the estimate and the
+        conditional remaining time, so a strategy is applied the same way to pending
+        and to running tasks.
+        """
+        strat = strategy or self._estimator.strategy
         running_until: dict[str, float] = {}
         for task_id, mono_start in state.running_since.items():
-            est = self._estimator.estimate(task_id)
+            est = self._estimator.estimate(task_id, strategy=strat)
             elapsed = now_mono - mono_start
             if use_conditional:
                 stats = self._estimator.get_stats(task_id)
                 samples = list(stats.samples()) if stats else []
-                rem = conditional_remaining(elapsed, samples, min_tail=_COND_MIN_TAIL)
+                rem = conditional_remaining(
+                    elapsed,
+                    samples,
+                    min_tail=_COND_MIN_TAIL,
+                    q=0.9 if strat == "p90" else 0.5,
+                    weights=stats.recency_weights() if stats and strat == "ewma" else None,
+                )
                 if rem is None and is_overrun(elapsed, samples, est.duration):
                     task = state.spec.tasks.get(task_id)
                     timeout = task.timeout if task is not None else 2 * est.duration
@@ -534,14 +547,13 @@ class Forecaster:
                 dag = state.spec.dag
                 order = topo_sort(dag.children)
 
-                running_until_h = self._compute_running_until(
-                    state, now_wall, now_mono, use_conditional=False
-                )
-                running_until_c = self._compute_running_until(
-                    state, now_wall, now_mono, use_conditional=True
-                )
-
                 for strategy in _STRATEGIES:
+                    running_until_h = self._compute_running_until(
+                        state, now_wall, now_mono, use_conditional=False, strategy=strategy
+                    )
+                    running_until_c = self._compute_running_until(
+                        state, now_wall, now_mono, use_conditional=True, strategy=strategy
+                    )
 
                     def dur(
                         task_id: str,
@@ -611,7 +623,9 @@ class Forecaster:
                         dag.parents,
                         self._workers,
                         state.finished_at,
-                        running_until_c,
+                        self._compute_running_until(
+                            state, now_wall, now_mono, use_conditional=True
+                        ),
                         task_samples=task_samples,
                         run_history=list(self._run_history),
                         priority=self._priority,
@@ -684,7 +698,10 @@ class Forecaster:
                 continue
             elapsed = now - mono_start
             typical = stats.median()
-            if elapsed <= max(stats.window) or elapsed < self._overrun_factor * typical:
+            if (
+                not is_overrun(elapsed, stats.samples(), typical)
+                or elapsed < self._overrun_factor * typical
+            ):
                 continue
             state.overrun_alerted.add(task_id)
             await self._bus.publish(

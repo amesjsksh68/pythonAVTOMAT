@@ -76,6 +76,19 @@ def test_samples_returns_snapshot() -> None:
     assert list(s) == [1.0, 2.0, 3.0]
 
 
+def test_recency_weights_decay_like_ewma_oldest_first() -> None:
+    stats = DurationStats(alpha=0.5)
+    for v in [1.0, 2.0, 3.0]:
+        stats.add(v)
+    assert stats.recency_weights() == [0.25, 0.5, 1.0]
+    assert DurationStats().recency_weights() == []
+
+
+def test_estimator_exposes_its_default_strategy() -> None:
+    assert DurationEstimator().strategy == "median"
+    assert DurationEstimator(default_strategy="ewma").strategy == "ewma"
+
+
 # ---------------------------------------------------------------------------
 # DurationEstimator — basic
 # ---------------------------------------------------------------------------
