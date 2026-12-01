@@ -12,13 +12,13 @@ import contextlib
 import csv
 import io
 import logging
-import os
 import random
 from pathlib import Path
 
 import httpx
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
+from taskflow.config import Settings
 from taskflow.core.errors import PermanentError, TransientError
 from taskflow.handlers.registry import handler
 from taskflow.notify import telegram
@@ -113,20 +113,26 @@ class SendTelegramParams(BaseModel):
 async def send_telegram(params: SendTelegramParams) -> dict[str, str]:
     """Send ``text`` to a Telegram chat.
 
-    The token comes from the environment (``TASKFLOW_TG_TOKEN``), never from params:
-    params are stored in the database and shown by the API. Without a token the text
-    is logged instead — the same fallback the alerts use — so the demo pipeline runs
-    on a machine with no bot configured.
+    The token comes from the settings (``TASKFLOW_TG_TOKEN`` in the environment or
+    ``.env``), never from params: params are stored in the database and shown by the
+    API. Without a token the text is logged instead — the same fallback the alerts
+    use — so the demo pipeline runs on a machine with no bot configured.
     """
-    token = os.environ.get(telegram.TOKEN_ENV)
-    if not token:
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        # Unreachable in the service (it validates the same settings at startup), but
+        # retrying cannot fix a bad configuration. Messages only: inputs may be secret.
+        raise PermanentError("; ".join(e["msg"] for e in exc.errors())) from None
+    if settings.tg_token is None:
         logger.warning(
             "send_telegram without %s, logged instead: %s", telegram.TOKEN_ENV, params.text
         )
         return {"delivered_to": "log"}
-    chat_id = params.chat_id or os.environ.get(telegram.CHAT_ENV)
-    if not chat_id:
+    chat_id = params.chat_id or settings.tg_chat_id
+    if not chat_id:  # the settings require a chat with a token; kept for the type checker
         raise PermanentError(f"no chat: pass chat_id or set {telegram.CHAT_ENV}")
+    token = settings.tg_token.get_secret_value()
     try:
         await telegram.send_message(token, chat_id, params.text)
     except telegram.TelegramError as exc:

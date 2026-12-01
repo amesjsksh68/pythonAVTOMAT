@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import pytest
@@ -140,8 +141,22 @@ async def test_handler_needs_a_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(telegram.TOKEN_ENV, TOKEN)
     monkeypatch.delenv(telegram.CHAT_ENV, raising=False)
 
-    with pytest.raises(PermanentError, match="no chat"):
+    with pytest.raises(PermanentError, match=telegram.CHAT_ENV):
         await HANDLERS["send_telegram"](text="summary")
+
+
+async def test_handler_reads_the_token_from_dotenv(
+    api: FakeApi, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The alerts get the token from Settings; the handler must see the same .env.
+    (tmp_path / ".env").write_text(
+        f"{telegram.TOKEN_ENV}={TOKEN}\n{telegram.CHAT_ENV}=42\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
+
+    assert await HANDLERS["send_telegram"](text="summary") == {"delivered_to": "telegram"}
+    assert json.loads(api.requests[0].content)["chat_id"] == "42"
 
 
 def test_notifier_is_telegram_only_with_a_token() -> None:
