@@ -1,4 +1,9 @@
-"""Service settings from the environment (prefix ``TASKFLOW_``)."""
+"""Service settings from the environment (prefix ``TASKFLOW_``) and an optional ``.env``.
+
+``.env`` is looked up in the current directory (start the service from the project
+root). Real environment variables win over it; a missing file is not an error. See
+``.env.example`` for every key.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,9 @@ from taskflow.core.coordinator import DEFAULT_MAX_ACTIVE_RUNS, DEFAULT_MAX_CONCU
 class Settings(BaseSettings):
     """``TASKFLOW_MAX_CONCURRENT=8`` etc. Invalid values fail at startup, not later."""
 
-    model_config = SettingsConfigDict(env_prefix="TASKFLOW_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="TASKFLOW_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
 
     max_concurrent: int = Field(DEFAULT_MAX_CONCURRENT, ge=1, description="worker slots")
     max_active_runs: int = Field(

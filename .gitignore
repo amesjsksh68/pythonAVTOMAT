@@ -28,6 +28,7 @@ htmlcov/
 *.sqlite3
 .env
 .env.*
+!.env.example
 
 # IDE / OS
 .idea/

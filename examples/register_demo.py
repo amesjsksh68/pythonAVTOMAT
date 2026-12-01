@@ -12,16 +12,16 @@ successful runs of every task). ``--deadline-in M`` moves the root's deadline to
 minutes after each start, so the chance of meeting it is not a trivial 100 % (the
 file's 09:30 is many hours away for a manual run).
 
-Idempotent: a task that already exists is updated with PATCH instead of failing with
-409, so the command can be repeated after editing ``demo_pipeline.json``. Tasks are
-sent in file order, which lists every dependency before its dependents. Tasks of the
-demo pipeline that the file no longer lists (from an older version of it) are deleted.
+Registration is ``taskflow apply --prune`` (see ``taskflow/cli.py``): idempotent, so the
+command can be repeated after editing ``demo_pipeline.json``, and tasks of the demo
+pipeline that the file no longer lists are deleted. This script adds what only the demo
+needs: runs in a row and a moving deadline. For your own pipeline use
+``uv run taskflow apply your_pipeline.json``.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 import time
@@ -33,66 +33,17 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from taskflow.cli import DEFAULT_URL, ApplyError, prepare, prune, register, trigger
+from taskflow.cli import load_tasks as load_file
+
 DEMO_FILE = Path(__file__).with_name("demo_pipeline.json")
-DEFAULT_URL = "http://127.0.0.1:8000"
 POLL_SEC = 1.0
+
+__all__ = ["deadline_in", "load_tasks", "main", "prune", "register", "trigger"]
 
 
 def load_tasks(path: Path = DEMO_FILE) -> list[dict[str, Any]]:
-    tasks: list[dict[str, Any]] = json.loads(path.read_text(encoding="utf-8"))
-    return tasks
-
-
-def register(client: httpx.Client, tasks: list[dict[str, Any]]) -> list[str]:
-    """Create or update every task; return one line per task saying which happened."""
-    report = []
-    for task in tasks:
-        response = client.post("/tasks", json=task)
-        if response.status_code == httpx.codes.CONFLICT:
-            changes = {key: value for key, value in task.items() if key != "id"}
-            response = client.patch(f"/tasks/{task['id']}", json=changes)
-            action = "updated"
-        else:
-            action = "created"
-        if response.is_error:
-            raise SystemExit(f"{task['id']}: HTTP {response.status_code} {response.text}")
-        report.append(f"{action:>8} {task['id']}")
-    return report
-
-
-def prune(client: httpx.Client, tasks: list[dict[str, Any]]) -> list[str]:
-    """Delete tasks of the demo pipeline that the file no longer lists.
-
-    Only descendants of the file's root are touched, so unrelated tasks in the same
-    service stay. Leaves go first: a task with dependents cannot be deleted (409).
-    """
-    keep = {task["id"] for task in tasks}
-    response = client.get("/tasks")
-    if response.is_error:
-        raise SystemExit(f"list tasks: HTTP {response.status_code} {response.text}")
-    parents = {t["id"]: set(t["depends_on"]) for t in response.json()}
-    pipeline = {tasks[0]["id"]}
-    while grown := {t for t, ps in parents.items() if ps & pipeline} - pipeline:
-        pipeline |= grown
-    stale = pipeline - keep
-    report = []
-    while stale:
-        leaves = {t for t in stale if not any(t in parents[o] for o in stale - {t})}
-        for task_id in sorted(leaves):
-            response = client.delete(f"/tasks/{task_id}")
-            if response.is_error:
-                raise SystemExit(f"{task_id}: HTTP {response.status_code} {response.text}")
-            report.append(f"{'deleted':>8} {task_id}")
-        stale -= leaves
-    return report
-
-
-def trigger(client: httpx.Client, root: str) -> int:
-    response = client.post(f"/tasks/{root}/trigger")
-    if response.is_error:
-        raise SystemExit(f"trigger {root}: HTTP {response.status_code} {response.text}")
-    run_id: int = response.json()["pipeline_run_id"]
-    return run_id
+    return load_file(path)
 
 
 def deadline_in(minutes: int, timezone: str, now: datetime | None = None) -> str:
@@ -145,8 +96,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    tasks = load_tasks(args.file)
-    root = tasks[0]
+    try:
+        run(args)
+    except ApplyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run(args: argparse.Namespace) -> None:
+    tasks = prepare(load_tasks(args.file))
+    root = tasks[0]  # dependencies first: the demo's single root leads
     with httpx.Client(base_url=args.url, timeout=10) as client:
         for line in register(client, tasks) + prune(client, tasks):
             print(line)
@@ -158,7 +118,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"started run #{run_id}: {args.url}/ui?run={run_id}")
             if args.runs:
                 print(f"[{i + 1}/{runs}] {describe(wait_finished(client, run_id))}")
-    return 0
 
 
 if __name__ == "__main__":
