@@ -1,0 +1,160 @@
+[
+  {
+    "id": "late_start",
+    "handler": "sleep",
+    "params": {
+      "seconds": 5
+    },
+    "schedule": {
+      "kind": "cron",
+      "value": "0 3 1 1 *",
+      "timezone": "Asia/Yekaterinburg"
+    },
+    "timeout": 60,
+    "deadline": "03:05"
+  },
+  {
+    "id": "late_step_01",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_start"
+    ]
+  },
+  {
+    "id": "late_step_02",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_01"
+    ]
+  },
+  {
+    "id": "late_step_03",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_02"
+    ]
+  },
+  {
+    "id": "late_step_04",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_03"
+    ]
+  },
+  {
+    "id": "late_step_05",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_04"
+    ]
+  },
+  {
+    "id": "late_step_06",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_05"
+    ]
+  },
+  {
+    "id": "late_step_07",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_06"
+    ]
+  },
+  {
+    "id": "late_step_08",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_07"
+    ]
+  },
+  {
+    "id": "late_step_09",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_08"
+    ]
+  },
+  {
+    "id": "late_step_10",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_09"
+    ]
+  },
+  {
+    "id": "late_step_11",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_10"
+    ]
+  },
+  {
+    "id": "late_step_12",
+    "handler": "sleep",
+    "params": {
+      "seconds": 20,
+      "jitter": 0.1
+    },
+    "timeout": 60,
+    "depends_on": [
+      "late_step_11"
+    ]
+  }
+]
