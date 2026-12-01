@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import islice, pairwise
 from zoneinfo import ZoneInfo
 
 import pytest
 from croniter import croniter
 
-from taskflow.core.cron import CronExpr, next_after, parse
+from taskflow.core.cron import CronExpr, fire_times, next_after, parse
 
 
 def ts(iso: str) -> float:
@@ -84,14 +85,8 @@ def test_result_is_strictly_after_even_on_an_exact_match() -> None:
 
 
 def test_31st_skips_the_months_without_one() -> None:
-    expr = parse("0 0 31 * *")
-    found = []
-    after = ts("2027-01-31T00:00:00+00:00")
-    for _ in range(4):
-        moment = next_after(expr, after, "UTC")
-        assert moment is not None
-        found.append(iso(moment))
-        after = moment
+    moments = fire_times(parse("0 0 31 * *"), ts("2027-01-31T00:00:00+00:00"), "UTC")
+    found = [iso(moment) for moment in islice(moments, 4)]
 
     assert found == [
         "2027-03-31T00:00:00+00:00",
@@ -103,14 +98,11 @@ def test_31st_skips_the_months_without_one() -> None:
 
 def test_both_day_fields_restricted_fire_on_either() -> None:
     # 13th of the month OR a Friday. 2027-08-06 is a Friday; 2027-08-13 is both.
-    expr = parse("0 0 13 * 5")
-    after = ts("2027-08-01T00:00:00+00:00")
-    found = []
-    for _ in range(4):
-        moment = next_after(expr, after, "UTC")
-        assert moment is not None
-        found.append(datetime.fromtimestamp(moment, ZoneInfo("UTC")).date().isoformat())
-        after = moment
+    moments = fire_times(parse("0 0 13 * 5"), ts("2027-08-01T00:00:00+00:00"), "UTC")
+    found = [
+        datetime.fromtimestamp(moment, ZoneInfo("UTC")).date().isoformat()
+        for moment in islice(moments, 4)
+    ]
 
     assert found == ["2027-08-06", "2027-08-13", "2027-08-20", "2027-08-27"]
 
@@ -163,14 +155,10 @@ def test_repeated_local_time_fires_once() -> None:
 
 def test_fire_times_inside_the_repeated_hour_keep_moving_forward() -> None:
     # Every 20 minutes through the fall-back night: never a time <= the previous one.
-    expr = parse("*/20 * * * *")
     after = ts("2027-10-31T01:50:00+02:00")
-    previous = after
-    for _ in range(8):
-        moment = next_after(expr, previous, "Europe/Berlin")
-        assert moment is not None
-        assert moment > previous
-        previous = moment
+    moments = [after, *islice(fire_times(parse("*/20 * * * *"), after, "Europe/Berlin"), 8)]
+
+    assert all(earlier < later for earlier, later in pairwise(moments))
 
 
 def test_matches_agrees_with_the_search() -> None:
@@ -207,3 +195,28 @@ def test_search_gives_up_after_the_horizon() -> None:
     )
 
     assert next_after(impossible, ts("2027-01-01T00:00:00+00:00"), "UTC") is None
+
+
+def test_fire_times_is_lazy_and_endless() -> None:
+    # Every minute, forever: only the values actually taken are computed.
+    after = ts("2027-01-15T10:00:00+00:00")
+    moments = fire_times(parse("* * * * *"), after, "UTC")
+
+    assert next(moments) == after + 60
+    assert next(moments) == after + 120
+    assert list(islice(moments, 3)) == [after + 180, after + 240, after + 300]
+
+
+def test_fire_times_ends_when_nothing_matches() -> None:
+    # February 31st, built by hand as above: the generator stops instead of yielding None.
+    impossible = CronExpr(
+        minutes=frozenset({0}),
+        hours=frozenset({0}),
+        days=frozenset({31}),
+        months=frozenset({2}),
+        weekdays=frozenset(range(7)),
+        day_any=False,
+        weekday_any=True,
+    )
+
+    assert list(fire_times(impossible, ts("2027-01-01T00:00:00+00:00"), "UTC")) == []
