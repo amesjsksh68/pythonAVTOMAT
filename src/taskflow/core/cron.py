@@ -21,6 +21,7 @@ by "09:00"), and only the result is converted to UTC with ``zoneinfo``.
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -128,6 +129,22 @@ def next_after(expr: CronExpr, after: float, timezone: str) -> float | None:
 
 
 _MINUTE_STEP = timedelta(minutes=1)
+
+
+def fire_times(expr: CronExpr, after: float, timezone: str) -> Iterator[float]:
+    """Every fire time strictly after ``after``, in order, computed lazily.
+
+    A generator over ``next_after``: each value is found only when the caller asks for
+    it, so the sequence is endless and costs nothing until consumed. Take what you need
+    with ``itertools.islice`` or ``break``. It ends early only if ``next_after`` finds
+    nothing within ``SEARCH_YEARS`` of the previous fire time.
+    """
+    while True:
+        moment = next_after(expr, after, timezone)
+        if moment is None:
+            return
+        yield moment
+        after = moment
 
 
 def _next_local(expr: CronExpr, t: datetime, last_year: int) -> datetime | None:
