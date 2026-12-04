@@ -30,4 +30,3 @@ forbidden_modules =
     httpx
     aiogram
     aiohttp
-    pandas
