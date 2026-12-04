@@ -1,1 +1,1 @@
-"""Persistence adapters (in-memory, SQLite)."""
+"""Persistence adapters (in-memory, SQL via SQLAlchemy)."""

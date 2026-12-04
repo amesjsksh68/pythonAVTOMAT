@@ -34,8 +34,11 @@ class Settings(BaseSettings):
         description="which ready task gets a free slot first: fifo (readiness order) | "
         "lcpf (longest remaining critical path); the forecast simulates the same one",
     )
-    db_path: str = Field(
-        "taskflow.db", description="SQLite file; ':memory:' for a throwaway database"
+    db_url: str = Field(
+        "sqlite+aiosqlite:///taskflow.db",
+        description="SQLAlchemy URL with an async driver: sqlite+aiosqlite:///taskflow.db, "
+        "sqlite+aiosqlite:///:memory: (throwaway), "
+        "postgresql+asyncpg://user:password@host/db (needs the 'postgres' extra)",
     )
     # SecretStr: printed as '**********' in reprs, logs and tracebacks.
     tg_token: SecretStr | None = Field(None, description="Telegram bot token; unset = console")

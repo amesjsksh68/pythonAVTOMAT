@@ -1,8 +1,8 @@
 """Run repository contract, checked against both implementations.
 
 The core cannot tell the repositories apart, so the same tests run against the in-memory
-one and against SQLite on a temporary file: ids, atomic pipeline creation, KeyError on
-unknown ids, filters and ordering.
+one and against SQL storage (SQLite on a temporary file, more with ``tests.sql_backends``):
+ids, atomic pipeline creation, KeyError on unknown ids, filters and ordering.
 """
 
 from __future__ import annotations
@@ -13,19 +13,21 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from taskflow.core.ports import RunRepository
 from taskflow.models import RunStatus as S
 from taskflow.storage.memory import InMemoryRunRepository
-from taskflow.storage.sqlite import SqliteStorage
+from taskflow.storage.sql import SqlStorage, sqlite_url
+from tests.sql_backends import SQL_BACKENDS, open_sql
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=["memory", *SQL_BACKENDS])
 async def repo(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[RunRepository]:
     if request.param == "memory":
         yield InMemoryRunRepository()
         return
-    async with SqliteStorage(tmp_path / "runs.db") as storage:
+    async with open_sql(request.param, tmp_path) as storage:
         yield storage
 
 
@@ -115,13 +117,13 @@ async def test_every_field_round_trips(repo: RunRepository) -> None:
 
 
 async def test_sqlite_survives_reopening(tmp_path: Path) -> None:
-    path = tmp_path / "runs.db"
-    async with SqliteStorage(path) as storage:
+    url = sqlite_url(tmp_path / "runs.db")
+    async with SqlStorage(url) as storage:
         pipeline, root = await storage.create_pipeline_run(
             root_task="fetch", started_at=1.0, deadline_at=2.0
         )
 
-    async with SqliteStorage(path) as reopened:
+    async with SqlStorage(url) as reopened:
         assert await reopened.get_pipeline_run(pipeline.id) == pipeline
         assert await reopened.pipeline_task_runs(pipeline.id) == [root]
         # Ids keep growing after a restart: they are the database's, not a counter's.
@@ -132,9 +134,10 @@ async def test_sqlite_survives_reopening(tmp_path: Path) -> None:
 
 
 async def test_sqlite_uses_wal_and_enforces_foreign_keys(tmp_path: Path) -> None:
-    async with SqliteStorage(tmp_path / "runs.db") as storage:
+    async with SqlStorage(sqlite_url(tmp_path / "runs.db")) as storage:
         await storage.create_pipeline_run(root_task="fetch", started_at=1.0, deadline_at=None)
 
+    # Checked with plain sqlite3, bypassing SQLAlchemy: the file itself must be in WAL.
     # closing(): sqlite3's own context manager only commits, it does not close.
     with contextlib.closing(sqlite3.connect(tmp_path / "runs.db")) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
@@ -144,8 +147,8 @@ async def test_sqlite_uses_wal_and_enforces_foreign_keys(tmp_path: Path) -> None
 
 async def test_failed_pipeline_creation_leaves_nothing_behind(tmp_path: Path) -> None:
     # The root run's INSERT fails inside the transaction: the pipeline row must go too.
-    async with SqliteStorage(tmp_path / "runs.db") as storage:
-        with pytest.raises(sqlite3.IntegrityError):
+    async with SqlStorage(sqlite_url(tmp_path / "runs.db")) as storage:
+        with pytest.raises(IntegrityError):
             await storage.create_pipeline_run(
                 root_task=None,  # type: ignore[arg-type]  # NOT NULL violation on purpose
                 started_at=1.0,
@@ -158,7 +161,7 @@ async def test_failed_pipeline_creation_leaves_nothing_behind(tmp_path: Path) ->
 
 async def test_sqlite_needs_start(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="not started"):
-        await SqliteStorage(tmp_path / "runs.db").get_pipeline_run(1)
+        await SqlStorage(sqlite_url(tmp_path / "runs.db")).get_pipeline_run(1)
 
 
 async def test_unfinished_runs_and_last_start_per_root(repo: RunRepository) -> None:

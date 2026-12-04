@@ -18,7 +18,7 @@ import pytest
 from taskflow.core.events import PipelineFinished
 from taskflow.handlers.registry import validation_context
 from taskflow.models import RunStatus as S
-from taskflow.storage.sqlite import SqliteStorage
+from taskflow.storage.sql import SqlStorage, sqlite_url
 from tests.coordinator_env import Env, make_env
 from tests.factories import define
 from tests.fakes import FakeClock
@@ -56,7 +56,7 @@ def db_path(tmp_path: Path) -> Path:
 
 @contextlib.asynccontextmanager
 async def life(db_path: Path, clock: FakeClock) -> AsyncIterator[Env]:
-    async with SqliteStorage(db_path, validation_context=validation_context()) as storage:
+    async with SqlStorage(sqlite_url(db_path), validation_context=validation_context()) as storage:
         env = make_env(repo=storage, tasks_repo=storage, clock=clock)
         try:
             yield env

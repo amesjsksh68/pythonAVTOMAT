@@ -1,4 +1,4 @@
-"""Task repository contract, checked against the in-memory one and SQLite."""
+"""Task repository contract, checked against the in-memory one and SQL storage."""
 
 from __future__ import annotations
 
@@ -11,16 +11,17 @@ from pydantic import ValidationError
 from taskflow.core.ports import StoredTask, TaskRepository
 from taskflow.handlers.registry import validation_context
 from taskflow.storage.memory import InMemoryTaskRepository
-from taskflow.storage.sqlite import SqliteStorage
+from taskflow.storage.sql import SqlStorage, sqlite_url
 from tests.factories import define
+from tests.sql_backends import SQL_BACKENDS, open_sql
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=["memory", *SQL_BACKENDS])
 async def tasks(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[TaskRepository]:
     if request.param == "memory":
         yield InMemoryTaskRepository()
         return
-    async with SqliteStorage(tmp_path / "t.db", validation_context=validation_context()) as db:
+    async with open_sql(request.param, tmp_path, validation_context=validation_context()) as db:
         yield db
 
 
@@ -61,10 +62,10 @@ async def test_delete_removes_and_tolerates_missing_ids(tasks: TaskRepository) -
 
 async def test_stored_definition_is_validated_again_on_load(tmp_path: Path) -> None:
     # A deploy removed the handler: loading must fail loudly, not run it hours later.
-    path = tmp_path / "t.db"
-    async with SqliteStorage(path) as db:
+    url = sqlite_url(tmp_path / "t.db")
+    async with SqlStorage(url) as db:
         await db.save_task(define("fetch", root=True), created_at=1.0)
 
-    async with SqliteStorage(path, validation_context={"handlers": {}}) as db:
+    async with SqlStorage(url, validation_context={"handlers": {}}) as db:
         with pytest.raises(ValidationError, match="unknown handler"):
             await db.list_tasks()

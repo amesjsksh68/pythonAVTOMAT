@@ -1,6 +1,6 @@
 """In-memory repositories: for core tests and for running without a database.
 
-Same interface and semantics as ``SqliteStorage``, so the core cannot tell them apart
+Same interface and semantics as ``SqlStorage``, so the core cannot tell them apart
 (the contract tests run against both). Nothing survives a restart.
 """
 

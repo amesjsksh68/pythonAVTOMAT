@@ -8,7 +8,6 @@ get their real implementations, and the core gets wired to the API. Run with::
 
 from __future__ import annotations
 
-import logging
 import random
 from typing import Any
 
@@ -33,7 +32,7 @@ from taskflow.handlers.registry import HANDLERS, HandlerSpec, validation_context
 from taskflow.notify.alerts import Alerts
 from taskflow.notify.console import ConsoleNotifier
 from taskflow.notify.telegram import TelegramNotifier
-from taskflow.storage.sqlite import SqliteStorage
+from taskflow.storage.sql import SqlStorage
 
 
 def build_core(
@@ -47,15 +46,15 @@ def build_core(
 ) -> Core:
     """Assemble the core. Every argument has a production default; tests override.
 
-    Without ``repo`` and ``tasks`` both live in one ``SqliteStorage`` at
-    ``settings.db_path``; it is opened and closed by the app's lifespan.
+    Without ``repo`` and ``tasks`` both live in one ``SqlStorage`` at
+    ``settings.db_url``; it is opened and closed by the app's lifespan.
     """
     settings = settings or Settings()
     clock = clock or RealClock()
     handlers = HANDLERS if handlers is None else handlers
     resources: list[Lifecycle] = []
     if repo is None or tasks is None:
-        storage = SqliteStorage(settings.db_path, validation_context=validation_context(handlers))
+        storage = SqlStorage(settings.db_url, validation_context=validation_context(handlers))
         resources.append(storage)
         repo, tasks = repo or storage, tasks or storage
     bus = EventBus()
@@ -149,6 +148,4 @@ def make_notifier(settings: Settings) -> Notifier:
 
 def create_app() -> FastAPI:
     """Factory for uvicorn (``--factory``): settings are read at startup, not import."""
-    # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
     return create_api(build_core())
