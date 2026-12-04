@@ -8,12 +8,8 @@ as retryable but logged with a traceback, since it is most likely a bug.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import csv
-import io
 import logging
 import random
-from pathlib import Path
 
 import httpx
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
@@ -139,71 +135,3 @@ async def send_telegram(params: SendTelegramParams) -> dict[str, str]:
         error = TransientError if exc.retryable else PermanentError
         raise error(str(exc)) from None
     return {"delivered_to": "telegram"}
-
-
-class CsvStatsParams(BaseModel):
-    path: str = Field(description="path to a CSV file; must exist and be readable")
-    columns: list[str] = Field(
-        default_factory=list,
-        description="numeric columns to summarise; empty = all numeric columns",
-    )
-
-
-@handler("csv_stats", CsvStatsParams)
-async def csv_stats(params: CsvStatsParams) -> dict[str, dict[str, float]]:
-    """Read a CSV file and return descriptive stats for numeric columns.
-
-    Runs the CPU-bound parsing in a thread pool via ``asyncio.to_thread`` so it
-    does not block the event loop on large files.
-    """
-    return await asyncio.to_thread(_compute_csv_stats, params.path, params.columns)
-
-
-def _compute_csv_stats(path: str, columns: list[str]) -> dict[str, dict[str, float]]:
-    text = Path(path).read_text(encoding="utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None:
-        raise PermanentError(f"csv_stats: {path!r} is empty or has no header row")
-
-    target = set(columns) if columns else None
-    buckets: dict[str, list[float]] = {}
-    for row in reader:
-        for field, raw in row.items():
-            if target is not None and field not in target:
-                continue
-            if raw is None or raw.strip() == "":
-                continue
-            with contextlib.suppress(ValueError):
-                buckets.setdefault(field, []).append(float(raw))
-
-    if target:
-        missing = target - buckets.keys()
-        if missing:
-            raise PermanentError(f"csv_stats: columns not found or not numeric: {sorted(missing)}")
-
-    result: dict[str, dict[str, float]] = {}
-    for col, values in buckets.items():
-        n = len(values)
-        if n == 0:
-            continue
-        total = sum(values)
-        mean = total / n
-        sorted_v = sorted(values)
-        median = _median(sorted_v)
-        variance = sum((x - mean) ** 2 for x in values) / n
-        result[col] = {
-            "count": float(n),
-            "sum": total,
-            "mean": mean,
-            "median": median,
-            "std": variance**0.5,
-            "min": sorted_v[0],
-            "max": sorted_v[-1],
-        }
-    return result
-
-
-def _median(sorted_v: list[float]) -> float:
-    n = len(sorted_v)
-    mid = n // 2
-    return sorted_v[mid] if n % 2 else (sorted_v[mid - 1] + sorted_v[mid]) / 2

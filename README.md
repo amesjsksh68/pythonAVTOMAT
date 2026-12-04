@@ -145,7 +145,7 @@ uv run taskflow apply my_pipeline.json --trigger   # ...и сразу запус
 - **Не атомарно.** Если сервис отказал на какой-то задаче (например, нарушено правило
   пайплайна), задачи до неё уже применены. Исправить файл и запустить снова.
 - **Код в задачах — только из реестра обработчиков**: `sleep`, `flaky`, `http_get`,
-  `send_telegram`, `csv_stats`. Параметры каждого описаны в `handlers/builtin.py`. Свой
+  `send_telegram`. Параметры каждого описаны в `handlers/builtin.py`. Свой
   обработчик — это функция с `@handler("name", ParamsModel)` в
   `taskflow/handlers/builtin.py`.
 
