@@ -60,8 +60,8 @@ Telegram держать в нём безопасно.
 валют (`clean_*`), загрузка истории `fetch_history` и архивация `archive_raw`. Пять
 готовых задач на четыре слота дают очередь, и здесь видна политика диспетчера. Дальше
 считается статистика по валютам (`stats_*`), `build_trends` ждёт историю и две очистки,
-`build_charts` и `build_trends` сходятся в `build_report`, и `send_summary` шлёт сводку в
-Telegram. Всего 13 задач, прогон идёт 1–2 минуты. У `fetch_history`, `build_trends` и
+`build_charts` и `build_trends` сходятся в `build_report`, и `send_summary` завершает
+прогон (заглушка, в Telegram ничего не шлёт). Всего 13 задач, прогон идёт 1–2 минуты. У `fetch_history`, `build_trends` и
 `build_report` бывают выбросы в 2,5–3 раза: так у прогноза появляется хвост
 распределения. Дедлайн — 09:30.
 

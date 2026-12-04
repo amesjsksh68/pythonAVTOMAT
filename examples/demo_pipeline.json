@@ -76,8 +76,8 @@
   },
   {
     "id": "send_summary",
-    "handler": "send_telegram",
-    "params": {"text": "Курсы обновлены, сводка готова"},
+    "handler": "sleep",
+    "params": {"seconds": 2, "jitter": 0.2},
     "depends_on": ["build_report", "archive_raw"]
   }
 ]
