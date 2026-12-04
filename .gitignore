@@ -29,9 +29,13 @@ htmlcov/
 .env
 .env.*
 !.env.example
+pytest-of-*/
 
 # IDE / OS
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
+.uv-cache
+
+/.pre-commit-cache/
