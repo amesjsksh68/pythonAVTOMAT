@@ -12,6 +12,7 @@ from taskflow.api.app import create_app
 from taskflow.config import Settings
 from taskflow.core.clock import RealClock
 from taskflow.main import build_core
+from taskflow.storage.sql import sqlite_url
 from tests.integration.conftest import task_body
 from tests.integration.test_api_runs import wait_for_status
 
@@ -26,7 +27,7 @@ class Inbox:
 
 def test_final_failure_and_pipeline_end_reach_the_notifier(tmp_path: Path) -> None:
     inbox = Inbox()
-    core = build_core(Settings(db_path=str(tmp_path / "t.db")), notifier=inbox)
+    core = build_core(Settings(db_url=sqlite_url(tmp_path / "t.db")), notifier=inbox)
     with TestClient(create_app(core)) as client:
         client.post(
             "/tasks",
@@ -62,7 +63,7 @@ def test_forecast_past_the_deadline_reaches_the_notifier(tmp_path: Path) -> None
     start = datetime(2027, 1, 15, 8, 59, 50, tzinfo=UTC).timestamp()
     inbox = Inbox()
     core = build_core(
-        Settings(db_path=str(tmp_path / "t.db")), clock=_ShiftedClock(start), notifier=inbox
+        Settings(db_url=sqlite_url(tmp_path / "t.db")), clock=_ShiftedClock(start), notifier=inbox
     )
     with TestClient(create_app(core)) as client:
         client.post("/tasks", json=task_body("fetch", deadline="09:00"))

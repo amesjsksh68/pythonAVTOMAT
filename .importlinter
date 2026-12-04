@@ -25,5 +25,9 @@ forbidden_modules =
     fastapi
     uvicorn
     aiosqlite
+    sqlalchemy
+    asyncpg
     httpx
+    aiogram
+    aiohttp
     pandas

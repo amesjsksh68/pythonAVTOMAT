@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from taskflow.api.app import create_app
 from taskflow.config import Settings
 from taskflow.main import build_core
+from taskflow.storage.sql import sqlite_url
 from tests.integration.conftest import task_body
 from tests.integration.test_api_runs import wait_for_status
 
@@ -39,7 +40,7 @@ TASKS = [
 def test_one_slot_runs_tasks_in_the_policy_order(
     tmp_path: Path, policy: str, expected: list[str]
 ) -> None:
-    settings = Settings(max_concurrent=1, policy=policy, db_path=str(tmp_path / "t.db"))  # type: ignore[arg-type]
+    settings = Settings(max_concurrent=1, policy=policy, db_url=sqlite_url(tmp_path / "t.db"))  # type: ignore[arg-type]
     with TestClient(create_app(build_core(settings))) as client:
         for body in TASKS:
             assert client.post("/tasks", json=body).status_code == 201

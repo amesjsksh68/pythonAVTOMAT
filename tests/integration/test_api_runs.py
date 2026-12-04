@@ -19,6 +19,7 @@ from taskflow.config import Settings
 from taskflow.core.forecast.forecaster import PipelineForecast
 from taskflow.main import build_core
 from taskflow.models import PipelineRun, RunStatus, TaskRun
+from taskflow.storage.sql import sqlite_url
 from tests.integration.conftest import task_body
 
 POLL_TIMEOUT = 5.0
@@ -120,7 +121,7 @@ def test_bad_run_filters_are_422(client: TestClient, params: dict[str, Any]) -> 
 
 @pytest.mark.parametrize(("trials", "has_mc"), [(200, True), (0, False)])
 def test_monte_carlo_fields_follow_the_setting(db_path: Path, trials: int, has_mc: bool) -> None:
-    settings = Settings(db_path=str(db_path), forecast_mc_trials=trials)
+    settings = Settings(db_url=sqlite_url(db_path), forecast_mc_trials=trials)
     with TestClient(create_app(build_core(settings))) as client:
         forecast = run_diamond(client)["forecast"]
 

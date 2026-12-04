@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from taskflow.api.app import create_app
 from taskflow.config import Settings
 from taskflow.main import build_core
+from taskflow.storage.sql import sqlite_url
 
 
 @pytest.fixture
@@ -21,7 +22,9 @@ def db_path(tmp_path: Path) -> Path:
 
 def service(db_path: Path) -> TestClient:
     """A fresh service process on ``db_path``; enter it with ``with`` to run the lifespan."""
-    settings = Settings(max_concurrent=4, max_active_runs=1, retry_seed=1, db_path=str(db_path))
+    settings = Settings(
+        max_concurrent=4, max_active_runs=1, retry_seed=1, db_url=sqlite_url(db_path)
+    )
     return TestClient(create_app(build_core(settings)))
 
 

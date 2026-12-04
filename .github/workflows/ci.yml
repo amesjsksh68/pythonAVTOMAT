@@ -36,3 +36,36 @@ jobs:
 
       - name: Tests (core coverage >= 90%)
         run: uv run pytest --cov=taskflow.core --cov-report=term-missing --cov-fail-under=90
+
+  # The storage contract tests once more, on a real PostgreSQL: the SQL storage must not
+  # depend on SQLite (see tests/sql_backends.py).
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: taskflow
+          POSTGRES_PASSWORD: taskflow
+          POSTGRES_DB: taskflow_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U taskflow"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      TASKFLOW_TEST_DB_URL: postgresql+asyncpg://taskflow:taskflow@localhost:5432/taskflow_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --extra postgres
+
+      - name: Storage contract tests on PostgreSQL
+        run: uv run pytest tests/integration/test_run_repositories.py tests/integration/test_task_repositories.py -k external

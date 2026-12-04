@@ -44,7 +44,7 @@ from taskflow.core.scheduler import Scheduler
 from taskflow.handlers import builtin  # noqa: F401
 from taskflow.handlers.registry import HANDLERS, validation_context
 from taskflow.models import PipelineRun, RunStatus, TaskDefinition
-from taskflow.storage.sqlite import SqliteStorage
+from taskflow.storage.sql import SqlStorage, sqlite_url
 
 # ---------------------------------------------------------------------------
 # Benchmark pipeline: A -> B -> C -> D (linear, 4 tasks)
@@ -69,9 +69,9 @@ class _Snapshot:
 
 
 class _TrackingRepo:
-    """Thin proxy for SqliteStorage that also records forecast snapshots in memory."""
+    """Thin proxy for SqlStorage that also records forecast snapshots in memory."""
 
-    def __init__(self, inner: SqliteStorage) -> None:
+    def __init__(self, inner: SqlStorage) -> None:
         self._inner = inner
         self.snapshots: list[_Snapshot] = []
         self.actual_finish: dict[int, float] = {}
@@ -280,7 +280,7 @@ def _print_mc_coverage(mc_snaps: list[_Snapshot], actual: dict[int, float]) -> N
 
 async def main(n_runs: int, workers: int, warmup: int) -> None:
     ctx = validation_context(HANDLERS)
-    inner = SqliteStorage(":memory:", validation_context=ctx)
+    inner = SqlStorage(sqlite_url(":memory:"), validation_context=ctx)
     repo = _TrackingRepo(inner)
     await inner.start()
 
